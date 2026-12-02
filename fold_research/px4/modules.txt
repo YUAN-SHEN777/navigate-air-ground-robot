@@ -1,0 +1,8 @@
+# 研究模块清单：每行一个目录名（对应 px4/modules/<name>/）
+# 空行和 # 开头的行会被忽略。
+#
+# install.sh 会：
+#   1) 把 px4/modules/<name>/ 复制到 PX4 的 src/modules/<name>/
+#   2) 在 fold.px4board 里追加 CONFIG_MODULES_<NAME>=y
+#
+airground_transition

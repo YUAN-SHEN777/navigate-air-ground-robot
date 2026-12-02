@@ -1,0 +1,403 @@
+module_name: airground_transition
+parameters:
+  - group: Air-Ground Transition
+    definitions:
+      AT_USE_Z:
+        description:
+          short: Height-triggered phase switching
+          long: |
+            1 = drive the timeline by the height above ground instead of by time.
+                prop phase while above > AT_CUT_H, pre-spin phase below
+                AT_CUT_H, wheel phase below AT_WHEEL_H.
+                Height triggering is independent of the descent rate, so a
+                faster descent no longer inverts the sequence (measured: with
+                the time-based timeline and a 3x faster descent the vehicle
+                touched down 27 ms BEFORE the props were cut).
+            0 = legacy time-based timeline (AT_PROP_S / AT_OVERLAP_S).
+            Time based is also the automatic fallback when the local position
+            is not available.
+        type: enum
+        values:
+          0: Time based
+          1: Height based
+        default: 1
+
+      AT_CUT_H:
+        description:
+          short: Height to cut the props and pre-spin the wheels
+          long: |
+            Above-ground height at which the latched prop command is replaced by
+            the wheel command. Also the transition between the prop phase and
+            the pre-spin phase.
+            The gear servo takes about 1 s to travel 45 -> 135 deg and the
+            prop thrust is gone the moment the gear command is issued, so the
+            free-fall height equals this value. Keep it at or below 0.05 m
+            (impact sqrt(2*g*h) = 0.99 m/s).
+        type: float
+        unit: m
+        decimal: 3
+        min: 0
+        max: 2
+        increment: 0.005
+        default: 0.05
+
+      AT_WHEEL_H:
+        description:
+          short: Height to declare ground contact
+          long: |
+            Must be below AT_CUT_H. The wheel phase latches here and never
+            reverts, so a height bounce after touchdown cannot re-enable the
+            props.
+        type: float
+        unit: m
+        decimal: 3
+        min: 0
+        max: 1
+        increment: 0.005
+        default: 0.02
+
+      AT_PROP_S:
+        description:
+          short: Prop-only phase duration after entering EXT2
+          long: |
+            Only used when AT_USE_Z=0 or when no height is available.
+            Time between EXT2 activation (gear command sent) and the start of
+            the mechanical overlap. During this phase the latched motor command
+            keeps being replayed unchanged, so the prop thrust is frozen.
+            Third-generation mechanism: about 0.15 s.
+        type: float
+        unit: s
+        decimal: 3
+        min: 0
+        max: 2
+        increment: 0.01
+        default: 0.15
+
+      AT_OVERLAP_S:
+        description:
+          short: Prop+wheel overlap duration
+          long: |
+            Only used when AT_USE_Z=0 or when no height is available.
+            Mechanical overlap where the same motor drives both the propeller
+            and the wheel. Keep the motor speed at the hover point: the wheel
+            speed and the prop thrust are coupled through T = 51.2 * v^2, so
+            pre-spinning the wheel to 0.5 m/s would need 1.9x weight of thrust.
+            Third-generation mechanism: about 0.10 s.
+        type: float
+        unit: s
+        decimal: 3
+        min: 0
+        max: 2
+        increment: 0.01
+        default: 0.10
+
+      AT_LATCH_EN:
+        description:
+          short: Latch the incoming motor command on activation
+          long: |
+            1 = on activation, capture the last actuator_motors sample
+                (produced by the control allocator) and replay it unchanged
+                during the prop and overlap phases.
+            0 = use AT_HOVER_CTRL for all four channels instead.
+        type: enum
+        values:
+          0: Use AT_HOVER_CTRL
+          1: Latch incoming command
+        default: 1
+
+      AT_HOVER_CTRL:
+        description:
+          short: Fallback normalised motor command
+          long: |
+            Used when AT_LATCH_EN=0, or when no valid actuator_motors sample
+            was captured before activation. 0.5774 corresponds to the project's
+            TWR=3 airframe.
+        type: float
+        unit: norm
+        decimal: 4
+        min: 0
+        max: 1
+        increment: 0.0001
+        default: 0.5774
+
+      AT_DESC_CTRL:
+        description:
+          short: Thrust factor during the prop phase
+          long: |
+            Prop phase output = AT_HOVER_CTRL * AT_DESC_CTRL.
+            Because the gear servo needs about 1 s to travel and the props must
+            stay alive until AT_CUT_H (0.05 m), the module itself has to bring
+            the vehicle down: a factor below 1 makes it descend without any
+            external velocity setpoint.
+            Thrust ratio is the square of the command ratio, so 0.97 gives
+            0.94 of hover thrust = 0.59 m/s2 of descent acceleration.
+            0 = legacy behaviour: replay the latched actuator_motors command
+            unchanged (thrust frozen at the value captured on activation).
+        type: float
+        unit: norm
+        decimal: 2
+        min: 0
+        max: 1
+        increment: 0.01
+        default: 0
+
+      AT_MAX_SPEED:
+        description:
+          short: Maximum ground speed
+          long: Ground speed at full forward stick.
+        type: float
+        unit: m/s
+        decimal: 2
+        min: 0.1
+        max: 3
+        increment: 0.05
+        default: 1.2
+
+      AT_WHEEL_TRACK:
+        description:
+          short: Effective wheel track
+          long: |
+            Distance between the left and right wheel contact lines.
+            NOTE: this is the value at the working arm angle, not the joint
+            origin distance. At 34 deg the measured value is about 0.17 m.
+        type: float
+        unit: m
+        decimal: 3
+        min: 0.05
+        max: 0.5
+        increment: 0.005
+        default: 0.165
+
+      AT_SPD_SRC:
+        description:
+          short: Source of the ground-phase speed target
+          long: |
+            0 = sticks only (legacy behaviour, manual_control_setpoint)
+            1 = trajectory_setpoint velocity if fresh (< 500 ms), else sticks
+            2 = trajectory_setpoint only
+            The trajectory_setpoint NED velocity is projected onto the current
+            heading to get the forward speed target, and its yawspeed is used as
+            the yaw-rate target.
+        type: enum
+        values:
+          0: Sticks only
+          1: External if fresh, else sticks
+          2: External only
+        default: 1
+
+      AT_SPD_P:
+        description:
+          short: Forward speed loop P gain
+          long: |
+            Correction in m/s per m/s of forward-speed error, added to the
+            feedforward target. 0 disables the closed loop (pure feedforward,
+            i.e. the old open-loop behaviour).
+            The measured speed is vehicle_local_position vx/vy projected onto
+            the heading.
+        type: float
+        unit: norm
+        decimal: 2
+        min: 0
+        max: 3
+        increment: 0.05
+        default: 0.20
+
+      AT_SPD_I:
+        description:
+          short: Forward speed loop I gain
+          long: |
+            Integral gain in 1/s. Keep the integral ceiling (AT_SPD_IMAX) small:
+            on this vehicle the integral authority is the amplitude ceiling of
+            slow hunting more than it is a "force limit".
+        type: float
+        unit: norm
+        decimal: 2
+        min: 0
+        max: 3
+        increment: 0.05
+        default: 0.10
+
+      AT_SPD_IMAX:
+        description:
+          short: Forward speed integral limit
+          long: |
+            Absolute clamp of the integral term in m/s (it is a speed
+            correction, not a motor command). 0.3 m/s is about 20 % of
+            AT_MAX_SPEED.
+        type: float
+        unit: m/s
+        decimal: 2
+        min: 0
+        max: 1
+        increment: 0.01
+        default: 0.20
+
+      AT_SPD_TAU:
+        description:
+          short: Forward speed measurement low-pass time constant
+          long: |
+            First-order low pass on the measured forward speed.
+
+            Why it is needed: the EKF instantaneous velocity is very noisy on
+            the ground. Measured over a 16 s constant-command run the mean was
+            0.608 m/s while the final sample read 1.244 m/s (>100 % spread).
+            Feeding that straight into the PI makes the controller chase noise,
+            which showed up as wildly inconsistent multi-step responses.
+            0 = no filtering.
+        type: float
+        unit: s
+        decimal: 2
+        min: 0
+        max: 1
+        increment: 0.01
+        default: 0.15
+
+      AT_SPD_FB:
+        description:
+          short: Forward speed feedback source
+          long: |
+            0 = vehicle_local_position vx/vy (instantaneous EKF velocity)
+            1 = position difference over a ~0.32 s window (default)
+            The EKF instantaneous velocity is very noisy on the ground: in a
+            16 s constant-command run the mean was 0.608 m/s while one sample
+            read 1.244 m/s. The windowed position difference is naturally
+            smoothed and is the same quantity used to calibrate the ground
+            speed, so the loop and the measurement agree by construction.
+        type: enum
+        values:
+          0: EKF instantaneous velocity
+          1: Position difference window
+        default: 1
+
+      AT_LOG_HZ:
+        description:
+          short: Diagnostics log rate
+          long: |
+            When > 0, prints one line per period to the console (and therefore
+            to the SITL stdout log):
+
+              ATDBG t=... v_sp=... v_meas=... i=... ctrl=... jumps=... arm=...
+
+            Used to capture the speed loop time history, because the EKF makes
+            occasional position jumps (~2.5 m in one sample) that cannot be
+            diagnosed from outside.
+            0 = off.
+        type: float
+        unit: Hz
+        decimal: 1
+        min: 0
+        max: 20
+        increment: 0.5
+        default: 0
+
+      AT_YAW_GAIN:
+        description:
+          short: Stick roll to yaw-rate gain
+          long: Yaw rate command [rad/s] = AT_YAW_GAIN * roll stick.
+        type: float
+        unit: rad/s
+        decimal: 2
+        min: 0
+        max: 5
+        increment: 0.1
+        default: 1.5
+
+      AT_MAX_OMEGA:
+        description:
+          short: Motor speed at full wheel command
+          long: |
+            Must match the AirGroundMux wheel_max_omega, otherwise the commanded
+            ground speed does not equal the actual speed.
+        type: float
+        unit: rad/s
+        decimal: 0
+        min: 100
+        max: 4000
+        increment: 10
+        default: 2400
+
+      AT_GEAR_RATIO:
+        description:
+          short: Wheel gear ratio
+          long: Motor speed divided by wheel speed. 64:1 planetary reducer.
+        type: float
+        decimal: 0
+        min: 1
+        max: 200
+        increment: 1
+        default: 64
+
+      AT_WHEEL_R:
+        description:
+          short: Wheel radius
+          long: Used to convert between vehicle speed and wheel angular speed.
+        type: float
+        unit: m
+        decimal: 3
+        min: 0.01
+        max: 0.2
+        increment: 0.001
+        default: 0.04
+
+      AT_ARM_MIN_DEG:
+        description:
+          short: Arm angle at servo command -1
+          long: |
+            The wheel joints are mounted on the folding arms, so the joint axis
+            is tilted by the arm angle. At the 34 deg working angle the axis is
+            (0, sin34, +-cos34) in body frame, so only the sine component
+            produces forward motion: v = omega * R * sin(arm).
+
+            Ignoring this makes the kinematic constant 1/sin(theta) = 1.79x too
+            small, which shows up as "commanded 0.9 m/s, actual 0.48".
+            It also caps the achievable speed: 1.5 * sin(34) = 0.84 m/s.
+            Must match SIM_GZ_SV_MINA1.
+        type: float
+        unit: deg
+        decimal: 1
+        min: 0
+        max: 52
+        increment: 0.5
+        default: 0
+
+      AT_ARM_MAX_DEG:
+        description:
+          short: Arm angle at servo command +1
+          long: Must match SIM_GZ_SV_MAXA1. Used to turn actuator_servos[0] into
+            a physical arm angle for the speed-loop kinematics.
+        type: float
+        unit: deg
+        decimal: 1
+        min: 0
+        max: 90
+        increment: 0.5
+        default: 52
+
+      AT_STICK_DZ:
+        description:
+          short: Stick deadzone
+          long: |
+            Same role as GD_STICK_DZ: suppress the resting offset that would
+            otherwise creep the vehicle. Applied to throttle, pitch and roll
+            before the speed / yaw-rate mapping.
+        type: float
+        unit: norm
+        decimal: 2
+        min: 0
+        max: 0.5
+        increment: 0.01
+        default: 0.15
+
+      AT_TURN_SLOW:
+        description:
+          short: Turn speed reduction
+          long: |
+            v *= (1 - AT_TURN_SLOW * |roll|). 1.0 gives pure pivot at full
+            roll; 0 disables it.
+        type: float
+        unit: norm
+        decimal: 2
+        min: 0
+        max: 1
+        increment: 0.05
+        default: 1.0

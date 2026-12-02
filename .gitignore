@@ -1,0 +1,55 @@
+# ─────────────────────────────────────────────────────────────
+#  air-ground robot · Git 忽略规则
+#  仓库只收「源码 / 模型 / 文档」，不收构建产物与编辑器缓存
+# ─────────────────────────────────────────────────────────────
+
+# ── VS Code（browse.vc.db 单文件就 270 MB，绝不能提交）
+.vscode/
+
+# ── Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ── 构建产物
+build/
+px4_changes/gz_plugins/airground_mux/build/
+*.o
+*.so
+*.a
+
+# ── 仿真 / 测试运行时产物
+robot_tune*.urdf
+robot_tune*_world.sdf
+*.sdf.bak
+/logs/
+*.ulg
+*.mavlink
+*.bin.log
+
+# ── 固件产物（.px4 / .elf / .hex 体积大，按需发布为 Release）
+*.px4
+*.elf
+*.hex
+*.apj
+
+# ── 其他临时文件
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# ── 参考资料（第三方 PDF、往届材料，体积大且非本项目产出）
+paper/
+挑战杯/
+*.pdf
+
+# ── 凭据类（保险丝：任何路径下都不许提交）
+*api*key*
+*API*KEY*
+*secret*
+*token*
+.env

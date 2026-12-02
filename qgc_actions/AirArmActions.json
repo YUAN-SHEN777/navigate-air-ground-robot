@@ -1,0 +1,153 @@
+{
+    "version": 1,
+    "fileType": "MavlinkActions",
+    "actions": [
+        {
+            "label": "▲ Arm（解锁）",
+            "description": "MAV_CMD_COMPONENT_ARM_DISARM(400) param1=1 param2=0（不带 force）。★地面模式下用这个，不要用 Takeoff！Takeoff 会切 AUTO_TAKEOFF，直接踢掉 GROUND_DRIVE。前置条件：10 路模式切换已在 135°（地面位）；摆臂角建议 ≥30° 以保证车轮触地。",
+            "mavCmd": 400,
+            "compId": 1,
+            "param1": 1.0,
+            "param2": 0.0
+        },
+        {
+            "label": "▼ Disarm（上锁）",
+            "description": "MAV_CMD_COMPONENT_ARM_DISARM(400) param1=0 param2=0。若被拒（not landed），地面模式下加 param2=21196 强制。",
+            "mavCmd": 400,
+            "compId": 1,
+            "param1": 0.0,
+            "param2": 0.0
+        },
+        {
+            "label": "▶ 进入地面模式 (GROUND_DRIVE)",
+            "description": "★进入地面驾驶★ MAV_CMD_DO_SET_MODE(176)：param1=1(CUSTOM_MODE_ENABLED) param2=4(MAIN_MODE_AUTO) param3=11(SUB_MODE_EXTERNAL1) → nav_state=23。QGC 的模式下拉里看不到外部模式，只能靠这个按钮切。必须先把 10 路模式切到【135°（地面位）】且【未解锁】；摆臂角建议 30°。",
+            "mavCmd": 176,
+            "compId": 1,
+            "param1": 1,
+            "param2": 4,
+            "param3": 11,
+            "param7": 0
+        },
+        {
+            "label": "■ 回到 Position 模式",
+            "description": "退出地面模式。切回标准 Position 模式后 control_allocator 重新接管 actuator_motors，飞行链路恢复。切换前请先停稳、最好先 Disarm。",
+            "mavCmd": 176,
+            "compId": 1,
+            "param1": 1,
+            "param2": 3,
+            "param3": 0,
+            "param7": 0
+        },
+        {
+            "label": "️ 摆臂 0° (飞行安全位)",
+            "description": "★安全位★ MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=-1.0 → 输出 0 → 关节 0°。起飞前 / 飞行中摆臂必须在此位置。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": -1.0,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 6.5°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=-0.75 → 关节 6.5°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": -0.75,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 13°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=-0.5 → 关节 13°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": -0.5,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 19.5°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=-0.25 → 关节 19.5°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": -0.25,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 26° (中间)",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=0.0 → 输出 500 → 关节 26°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 0.0,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 32.5°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=0.25 → 关节 32.5°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 0.25,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 39°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=0.5 → 关节 39°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 0.5,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 45.5°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=0.75 → 关节 45.5°。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 0.75,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 48°",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=0.85 → 关节 48.1°。注意：48° 只是摆臂角，已不再作为模式门限；模式门限由 10 路 GD_MODE_MIN_DEG=135° 决定。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 0.85,
+            "param7": 1
+        },
+        {
+            "label": "摆臂 52° (地面行驶位)",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=1（9 路）param1=1.0 → 输出 1000 → 关节 52°。轮盘立起的地面行驶位。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 1.0,
+            "param7": 1        },
+        {
+            "label": "模式：地面 135° (10 路)",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=2（10 路模式切换）param1=+1.0 → 135°。初始 45° = 空中；135° = 地面。9 路摆臂角不受影响。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 1.0,
+            "param7": 2
+        },
+        {
+            "label": "模式：空中 45° (10 路)",
+            "description": "MAV_CMD_DO_SET_ACTUATOR(187) param7=2（10 路模式切换）param1=-1.0 → 45°。回到空中位；9 路摆臂角不受影响。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": -1.0,
+            "param7": 2
+        },
+        {
+            "label": "摆臂测试 +5°",
+            "description": "连续舵机测试步进：187 param7=9（自定义，不直接写执行器）param1=+5.0，由 ground_drive 按 GD_ARM_TEST/GD_ARM_RATE 换算成限时脉冲。仅台架使用。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": 5.0,
+            "param7": 9
+        },
+        {
+            "label": "摆臂测试 -5°",
+            "description": "连续舵机测试步进：187 param7=9 param1=-5.0，反向转 5°。仅台架使用。",
+            "mavCmd": 187,
+            "compId": 1,
+            "param1": -5.0,
+            "param7": 9
+        }
+    ]
+}

@@ -1,0 +1,9 @@
+menuconfig MODULES_AIRGROUND_TRANSITION
+	bool "airground_transition"
+	default n
+	---help---
+		Enable the airborne-to-ground transition external mode (EXT2).
+
+		Unlike ground_drive (EXT1) this mode does NOT require "landed" to
+		be entered, so it can take over actuator_motors shortly before
+		touchdown and run the prop/wheel handover timeline.

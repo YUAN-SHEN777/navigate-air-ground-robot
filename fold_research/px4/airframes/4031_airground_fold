@@ -1,0 +1,148 @@
+. ${R}etc/init.d/rc.mc_defaults
+
+# ============================================================================
+# 折展研究专用机架（EXT2 过渡模式）
+#
+# 与 4030_gz_airground 的唯一功能差别：多起一个 airground_transition（EXT2），
+# 它不要求 landed 即可进入，用于触地前 0.25 s 接管电机。
+#
+# 选择方式（二选一）：
+#   PX4_SYS_AUTOSTART=4031 PX4_SIM_MODEL=gz_airground   # 显式，推荐
+#   PX4_SIM_MODEL=gz_airground_fold                     # 需要同名模型
+# ============================================================================
+
+PX4_SIMULATOR=${PX4_SIMULATOR:=gz}
+PX4_GZ_WORLD=${PX4_GZ_WORLD:=airground}
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=gz_airground}
+
+# ==================== 接口使能 ====================
+param set SIM_GZ_EN 1
+
+# ==================== 多旋翼控制分配 ====================
+param set CA_AIRFRAME 0
+param set CA_ROTOR_COUNT 4
+
+param set CA_ROTOR0_PX +0.1008
+param set CA_ROTOR0_PY +0.1100
+param set CA_ROTOR0_KM +0.05
+
+param set CA_ROTOR1_PX +0.1008
+param set CA_ROTOR1_PY -0.1100
+param set CA_ROTOR1_KM -0.05
+
+param set CA_ROTOR2_PX -0.1092
+param set CA_ROTOR2_PY +0.1100
+param set CA_ROTOR2_KM -0.05
+
+param set CA_ROTOR3_PX -0.1092
+param set CA_ROTOR3_PY -0.1100
+param set CA_ROTOR3_KM +0.05
+
+# ==================== 桨/轮共用通道 ====================
+# CA_R_REV=15 + EC_DIS=500：中位 500 = 停，轮可双向。
+# 桨的零推力点由 AirGroundMux 的 prop_zero_offset=500 解码。
+param set CA_R_REV 15
+param set SIM_GZ_EC_DIS1 500
+param set SIM_GZ_EC_DIS2 500
+param set SIM_GZ_EC_DIS3 500
+param set SIM_GZ_EC_DIS4 500
+
+# ==================== 传感器 / 解锁 ====================
+param set SENS_EN_MAGSIM 0
+param set COM_RC_IN_MODE 1
+param set NAV_DLL_ACT 0
+
+# ==================== 悬停油门（性能调参类）====================
+param set-default MPC_THR_HOVER 0.5774
+
+# ==================== EKF 噪声声明 ====================
+# 仿真 model.sdf 把 IMU 陀螺噪声设成 0.025 rad/s（模拟齿轮箱/轮胎振动），
+# 必须同步告知 EKF，否则它过度信任陀螺 -> 悬停姿态摆动放大 1.6~2.4 倍。
+param set EKF2_GYR_NOISE 0.025
+
+# ==================== ESC / 舵机 功能映射 ====================
+param set SIM_GZ_EC_FUNC1 101
+param set SIM_GZ_EC_FUNC2 102
+param set SIM_GZ_EC_FUNC3 103
+param set SIM_GZ_EC_FUNC4 104
+
+param set SIM_GZ_SV_FUNC1 301
+param set SIM_GZ_SV_FUNC2 302
+
+# 9 路摆臂：0 ~ 52°
+param set SIM_GZ_SV_MIN1  0
+param set SIM_GZ_SV_MAX1  1000
+param set SIM_GZ_SV_MINA1 0
+param set SIM_GZ_SV_MAXA1 52
+param set SIM_GZ_SV_DIS1  0
+param set SIM_GZ_SV_FAIL1 0
+
+# 10 路档位：45° = 空中，135° = 地面
+param set SIM_GZ_SV_MIN2  0
+param set SIM_GZ_SV_MAX2  1000
+param set SIM_GZ_SV_MINA2 45
+param set SIM_GZ_SV_MAXA2 135
+param set SIM_GZ_SV_DIS2  0
+param set SIM_GZ_SV_FAIL2 0
+
+# ==================== 联调便利参数（仅 SITL 研究机架）====================
+# 自动上锁会打断长时序实验；真机机架请勿照抄。
+param set COM_DISARM_PRFLT 0
+param set COM_DISARM_LAND 0
+# 外部模式豁免 RC 失联 failsafe（bit3）
+param set COM_RCL_EXCEPT 8
+
+# ==================== 外部模式 ====================
+# 只启动过渡模块：它自己就管到地面跟踪（phase 2 = 差速驾驶）。
+#
+# 不要同时启动 ground_drive：两个外部模式会抢同一个注册话题，
+# mode_id 会随工作队列调度顺序互换（实测出现过 transition=23、ground_drive=24）。
+# 因此本机架里 airground_transition 固定为 EXTERNAL1。
+airground_transition start
+
+# ==================== 过渡时序 ====================
+# 档位舵机行程约 1 s，且 187 一发出桨推力立即消失，
+# 所以“自由落体高度”就等于断桨高度，必须压到 0.05 m 以内。
+param set AT_CUT_H    0.05
+param set AT_WHEEL_H  0.02
+# AT_DESC_CTRL 保持 0（= 原样重放锁存指令）。
+# 桨阶段是【开环】的（模块直写 actuator_motors，等同剥夺了姿态环），
+# 实测开环 0.79 s 就会从 vn=0.5 漂到 3.2 m/s、vd 从 0.15 漂到 1.9 m/s，
+# 所以桨阶段必须很短（< 0.3 s），由调用方贴近地面才切模式。
+param set AT_DESC_CTRL 0
+
+# ==================== 过渡时序（其余项）====================
+# 下面这些值全部等于 module.yaml 的 default，写在这里纯粹是为了
+# 防止 parameters.bson 里的旧值把默认值顶掉（PX4 先读 bson，后跑 airframe）。
+# ⚠️ 数值必须与已验证版本逐位一致，改动等于改行为。
+param set AT_USE_Z        1        # 1 = 按高度触发（与下降率无关）
+param set AT_PROP_S       0.15     # 仅 AT_USE_Z=0 的旧时间轴用
+param set AT_OVERLAP_S    0.10     # 同上
+param set AT_LATCH_EN     1        # 1 = 重放过渡瞬间锁存的桨指令
+param set AT_HOVER_CTRL   0.5774   # AT_LATCH_EN=0 时的悬停油门
+
+# ==================== 地面速度闭环（钉死本轮已验证值）====================
+# 验证记录（2026-12-02，Gazebo 真值，6 级台阶 0.3/0.6/0.9/1.2/0.6/0.3）：
+#   平均绝对误差 2.2%，全部 +1.4%~+2.6%（一致正偏置，可用 AT_WHEEL_R 标掉）
+# 前提：IMU 陀螺噪声 0.025 rad/s（model.sdf），否则 land detector 会判
+#       at_rest → EKF 零速更新 → 位置冻结/跳变，闭环失效（误差 9%）。
+param set AT_SPD_SRC      1        # 1 = 位置差分窗口（抗 EKF 瞬时跳变）
+param set AT_SPD_P        0.20
+param set AT_SPD_I        0.10
+param set AT_SPD_IMAX     0.20
+param set AT_SPD_TAU      0.15
+param set AT_SPD_FB       1
+param set AT_MAX_SPEED    1.2      # 轮顶速 1.5 m/s，留 20% 给转向
+param set AT_MAX_OMEGA    2400.0   # 必须与 mux <wheel_max_omega> 相等
+param set AT_GEAR_RATIO   64.0
+param set AT_WHEEL_R      0.04
+param set AT_WHEEL_TRACK  0.165
+param set AT_YAW_GAIN     1.5
+param set AT_STICK_DZ     0.15     # 只负责"回中即停"，别拿去当 ESC 死区
+param set AT_TURN_SLOW    1.0      # 1.0 = 满舵精确归零 -> 纯原地搓转
+param set AT_ARM_MIN_DEG  0.0      # 0 = 摆臂门控关闭（SITL 台架）
+param set AT_ARM_MAX_DEG  52.0
+
+# ==================== 诊断 ====================
+# 地面速度闭环的时序日志（ATDBG 行），5 Hz。分析完记得关掉（0）。
+param set AT_LOG_HZ 5

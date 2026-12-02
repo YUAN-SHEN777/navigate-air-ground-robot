@@ -1,0 +1,6 @@
+config.env
+docs/baseline-status.txt
+results/
+__pycache__/
+*.pyc
+*.ulg
