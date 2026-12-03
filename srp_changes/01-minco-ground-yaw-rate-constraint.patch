@@ -1,0 +1,91 @@
+diff --git a/air_ground_navigation/navigation/config/navigation.yaml b/air_ground_navigation/navigation/config/navigation.yaml
+index 71f4e91..6bfd497 100644
+--- a/air_ground_navigation/navigation/config/navigation.yaml
++++ b/air_ground_navigation/navigation/config/navigation.yaml
+@@ -33,6 +33,7 @@ planner_server:
+       ground_speed: 0.6
+       air_speed: 0.5
+       max_acceleration: 0.8
++      ground_max_yaw_rate: 0.6  # 差速底盘实测上限（drive_controller.W_TRUE_MAX）
+       knot_spacing: 0.5
+       tube_radius: 0.1
+       max_iterations: 100
+diff --git a/air_ground_navigation/navigation/include/air_ground_navigation/algorithms.hpp b/air_ground_navigation/navigation/include/air_ground_navigation/algorithms.hpp
+index d4c8390..ad231bb 100644
+--- a/air_ground_navigation/navigation/include/air_ground_navigation/algorithms.hpp
++++ b/air_ground_navigation/navigation/include/air_ground_navigation/algorithms.hpp
+@@ -52,6 +52,10 @@ struct OptimizerSettings {
+   double max_speed{0.6}, max_acceleration{0.8}, knot_spacing{0.5};
+   double jerk_weight{0.02}, time_weight{1.0}, anchor_weight{500.0}, tube_weight{4000.0};
+   double tube_radius{0.10};
++  // 转向可行性：若航向跟随路径切向，所需偏航角速度 ω = |v × a| / |v|²。
++  // 差速底盘的 ω 有上限，过弯半径 R = |v|/ω 不能小到轮距以内。
++  // <= 0 表示不约束（用于全向飞行器，例如多旋翼的空中段）。
++  double max_yaw_rate{0.0};
+   int max_iterations{100};
+ };
+ Trajectory optimizeMinco(const SearchResult &, const OptimizerSettings &, const VoxelMap &,
+diff --git a/air_ground_navigation/navigation/src/optimizer.cpp b/air_ground_navigation/navigation/src/optimizer.cpp
+index 5e626d6..3214339 100644
+--- a/air_ground_navigation/navigation/src/optimizer.cpp
++++ b/air_ground_navigation/navigation/src/optimizer.cpp
+@@ -76,6 +76,29 @@ struct Problem {
+           if (violation>0) {local+=2000*violation*violation; grad=8000*violation*v;}
+         };
+         bound(vel,p.settings.max_speed,gv); bound(acc,p.settings.max_acceleration,ga);
++        // 转向可行性约束（仅地面段）。多旋翼是全向飞行器，航向与位移解耦，
++        // 空中运动学里没有 ω = |v|·κ 这个关系，所以这里按 p.mode 跳过空中。
++        // 约束量 ω = |v × a| / |v|² 正是“航向跟随路径切向时需要的偏航角速度”，
++        // 与整流后的差速底盘能力直接可比（实测 W_TRUE_MAX = 0.6 rad/s）。
++        if (p.mode==Mode::Ground && p.settings.max_yaw_rate>0.0) {
++          const double s2=vel.x()*vel.x()+vel.y()*vel.y();
++          if (s2>1e-8) {
++            const double cross=vel.x()*acc.y()-vel.y()*acc.x();
++            const double omega=std::abs(cross)/s2;
++            const double viol=omega-p.settings.max_yaw_rate;
++            if (viol>0.0) {
++              local+=2000.0*viol*viol;
++              const double sgn=cross>=0.0 ? 1.0 : -1.0;
++              const double dP=4000.0*viol;
++              // dω/dvx = sgn·ay/s² − 2ω·vx/s² ;  dω/dvy = −sgn·ax/s² − 2ω·vy/s²
++              gv.x()+=dP*(sgn*acc.y()/s2-2.0*omega*vel.x()/s2);
++              gv.y()+=dP*(-sgn*acc.x()/s2-2.0*omega*vel.y()/s2);
++              // dω/dax = −sgn·vy/s² ;  dω/day = sgn·vx/s²
++              ga.x()+=dP*(-sgn*vel.y()/s2);
++              ga.y()+=dP*(sgn*vel.x()/s2);
++            }
++          }
++        }
+         const double weight=(j==0 || j==samples ? 0.5:1.0)/samples;
+         cost+=local*weight*p.times[i];
+         gc.block<6,3>(6*i,0)+=weight*p.times[i]*(b*gp.transpose()+bv*gv.transpose()+ba*ga.transpose());
+diff --git a/air_ground_navigation/navigation/src/plugins.cpp b/air_ground_navigation/navigation/src/plugins.cpp
+index 8b891df..570264d 100644
+--- a/air_ground_navigation/navigation/src/plugins.cpp
++++ b/air_ground_navigation/navigation/src/plugins.cpp
+@@ -54,6 +54,8 @@ public:
+     settings_.max_expansions=parameter(node_,name+".max_expansions",60000);
+     ground_speed_=parameter(node_,name+".ground_speed",0.6); air_speed_=parameter(node_,name+".air_speed",0.5);
+     optimization_.max_acceleration=parameter(node_,name+".max_acceleration",0.8);
++    // 地面转向能力：0 表示不约束。空中段强制关掉（全向飞行器不需要）。
++    ground_max_yaw_rate_=parameter(node_,name+".ground_max_yaw_rate",0.0);
+     optimization_.knot_spacing=parameter(node_,name+".knot_spacing",0.5);
+     optimization_.tube_radius=parameter(node_,name+".tube_radius",0.1);
+     optimization_.max_iterations=parameter(node_,name+".max_iterations",100);
+@@ -88,6 +90,7 @@ public:
+       seed_settings.relax_goal_clearance=planning.relax_goal_clearance;
+       const auto route=planHybrid(*store_->map,seed_settings,position(start.pose),position(goal.pose),cancel);
+       auto opt=optimization_; opt.max_speed=route.mode==Mode::Ground ? ground_speed_:air_speed_;
++      opt.max_yaw_rate=route.mode==Mode::Ground ? ground_max_yaw_rate_ : 0.0;
+       auto trajectory=optimizeMinco(route,opt,*store_->map,planning,store_->velocity,cancel);
+       trajectory.goal_yaw=tf2::getYaw(goal.pose.orientation);
+       trajectory.land_at_goal=std::abs(trajectory.sample(trajectory.duration()).z()-settings_.ground_z)<settings_.ground_tolerance;
+@@ -126,7 +129,7 @@ private:
+   }
+   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
+   std::shared_ptr<MapStore> store_; Settings settings_; OptimizerSettings optimization_;
+-  double ground_speed_{0.6},air_speed_{0.5},map_timeout_{2},seed_clearance_{0.08}; std::string frame_; uint64_t plan_id_{0};
++  double ground_speed_{0.6},air_speed_{0.5},ground_max_yaw_rate_{0.0},map_timeout_{2},seed_clearance_{0.08}; std::string frame_; uint64_t plan_id_{0};
+   rclcpp_lifecycle::LifecyclePublisher<air_ground_nav_interfaces::msg::HybridTrajectory>::SharedPtr trajectory_pub_;
+   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr search_pub_;
+ };

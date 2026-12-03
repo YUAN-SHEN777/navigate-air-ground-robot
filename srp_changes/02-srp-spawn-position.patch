@@ -1,0 +1,29 @@
+diff --git a/air_ground_robot_simulation/bringup/launch/simulation.launch.py b/air_ground_robot_simulation/bringup/launch/simulation.launch.py
+index 4bcaea3..59b0e28 100644
+--- a/air_ground_robot_simulation/bringup/launch/simulation.launch.py
++++ b/air_ground_robot_simulation/bringup/launch/simulation.launch.py
+@@ -93,6 +93,13 @@ def generate_launch_description():
+             'rgl_patterns_dir',
+             default_value=os.path.join(rgl_install, 'lidar_patterns'),
+         ),
++        # 机器人生成位置。默认 (0,0,0.1) 与上游一致；
++        # 加这三个参数是为了能把机器人直接放到指定关卡前，
++        # 因为运行中用 gz set_pose 瞬移后 /odom 不会跟随
++        # （/odom 来自点云配准类节点，不是 Gazebo 真值广播）。
++        DeclareLaunchArgument('spawn_x', default_value='0.0'),
++        DeclareLaunchArgument('spawn_y', default_value='0.0'),
++        DeclareLaunchArgument('spawn_z', default_value='0.1'),
+         OpaqueFunction(
+             function=_prepare_world,
+         ),
+@@ -147,7 +154,9 @@ def generate_launch_description():
+                 'topic': 'robot_description',
+                 'name': 'air_ground_robot',
+                 'allow_renaming': False,
+-                'z': 0.1,
++                'x': ParameterValue(LaunchConfiguration('spawn_x'), value_type=float),
++                'y': ParameterValue(LaunchConfiguration('spawn_y'), value_type=float),
++                'z': ParameterValue(LaunchConfiguration('spawn_z'), value_type=float),
+             }],
+         ),
+         Node(

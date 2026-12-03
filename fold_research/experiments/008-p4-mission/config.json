@@ -1,0 +1,179 @@
+{
+  "_实验": "008-p4-mission —— 自建三段关卡世界，用 SRP 的 planHybrid 做空地决策，再用 PX4 执行",
+  "_背景": "007 的 SRP 测试世界几何太简单（墙贯穿全域 y、只能垂直翻越），航迹角全程只摆动 26°，既验证不了真实转弯，也验证不了空地决策。",
+  "_核心思路": "不自己写 A*，复用 SRP 已有的 planHybrid()（返回 SearchResult{mode, reason}）。本实验提供『三档不同约束』的世界与任务，逼它做出不同选择。",
+  "_和SRP的关系": "世界生成两份：<name>.sdf（PX4 用，world name=p4_mission）与 <name>_srp.sdf（SRP 用，world name 必须叫 default，见 simulation.launch.py 的约束）。",
+
+  "world": {
+    "name": "p4_mission",
+    "srp_world_name": "default",
+    "_srp_name_说明": "SRP 的 simulation.launch.py 明确要求 'world name must be default'，所以 SRP 版要改世界名",
+    "ground_size_m": 90.0,
+    "_ground_说明": "地面平面取 90×90 以覆盖整条任务链（x 到 30）。⚠️ 早期设 24 是个 bug：±12 m 根本盖不到 x=17 的关卡3",
+    "corridor": {
+      "_说明": "两面侧墙把可通行区限制在 y∈[-12,12]。这样关卡1 的宽墙才有可能『全宽』，同时地面平面又能足够大",
+      "y_half_width": 12.0,
+      "x_start": -5.0,
+      "x_end": 35.0,
+      "wall_height": 2.0,
+      "wall_thickness": 0.3
+    },
+    "slope": {
+      "_说明": "部分地面做成斜坡（x=22 起）。⚠️ SRP 的地面是 2D 的：ground_z 固定 0.095，且 floor_voxel_top=0.10 以下的体素被直接忽略（search.cpp:35）——任何超过 0.10 m 的地面起伏都会被它当成『墙』，所以坡在 SRP 眼里一律不可通行、它一定选 Air。这个坡的真正验证价值在 PX4 侧：爬坡能力、斜坡起降、与平地的摩擦差异",
+      "enabled": true,
+      "start_x": 22.0,
+      "length": 5.0,
+      "width": 6.0,
+      "angle_deg": 20.0,
+      "y_center": 0.0,
+      "thickness": 0.1,
+      "platform_length": 3.0,
+      "_angle_说明": "爬坡难度实验变量。tan(20°)=0.36 → 5 m 长并升 1.82 m；改成 10° 可测缓坡，35° 可测极限",
+      "_platform_说明": "坡顶水平平台长度，让『爬上去』有个落脚点"
+    },
+    "ground_friction": 1.0,
+    "gravity": [0.0, 0.0, -9.8],
+    "physics": {"max_step_size": 0.001, "real_time_update_rate": 1000},
+
+    "_设计原则": "三段关卡沿 x 排开，每个任务只需经过其中一个 ⇒ 控制变量；串起来就是完整任务",
+    "srp_max_z_m": 3.0,
+    "_srp_max_z_说明": "SRP Settings.max_z 默认 3.0 —— 关卡2 的墙高必须大于它，否则 SRP 可以直接飞越，『必须转弯』就失效",
+    "srp_radius_m": 0.28,
+    "_srp_radius_说明": "SRP Settings.radius 默认 0.28 —— 地面通道净宽必须大于 2×此值，否则地面无解",
+    "obstacles": [
+      {
+        "name": "gate1_barrier",
+        "gate": 1,
+        "shape": "box",
+        "size": [0.3, 24.0, 0.4],
+        "pose": [4.5, 0.0, 0.2],
+        "note": "【必须起飞】0.4 m 高矮墙，y 向覆盖 ±12 与走廊同宽。机身约 0.25 m 且无爬坡能力 ⇒ 地面无解。⚠️ 高度不能超过 SRP 的 takeoff_height=0.6，否则空中也飞不过"
+      },
+      {
+        "name": "gate2_wall_south",
+        "gate": 2,
+        "shape": "box",
+        "size": [0.3, 13.5, 3.5],
+        "pose": [10.0, -5.25, 1.75],
+        "note": "【必须转弯】高 3.5 m > SRP max_z(3.0) 飞不过；覆盖 y∈[-12,+1.5]，通道在 y>+1.5"
+      },
+      {
+        "name": "gate2_wall_north",
+        "gate": 2,
+        "shape": "box",
+        "size": [0.3, 13.5, 3.5],
+        "pose": [13.0, 5.25, 1.75],
+        "note": "【必须转弯】覆盖 y∈[-1.5,+12]，通道在 y<-1.5。与上一堵相反 ⇒ 强制 S 形横摆（3 m 内横移 3.56 m，约 50° 转弯）"
+      },
+      {
+        "name": "gate3_block",
+        "gate": 3,
+        "shape": "box",
+        "size": [2.0, 7.0, 1.0],
+        "pose": [17.0, 0.0, 0.5],
+        "note": "【二选一】1.0 m 台子，y 向 ±3.5，两侧留地面通道。绕还是飞由 SRP 的 detour_ratio 决定；调 size[1] 可翻转决策"
+      }
+    ],
+    "landing_pad": {
+      "x0": 19.0, "x1": 21.5, "y0": -1.2, "y1": 1.2,
+      "_说明": "终点标记，仅视觉（无碰撞）"
+    },
+    "decision_probe": {
+      "_说明": "关卡3 的决策翻转实验：把 gate3 的 size[1] 依次设为这些值，观察 SRP 从 Ground 翻成 Air 的临界点",
+      "gate3_widths_m": [2.0, 4.0, 7.0, 10.0, 14.0],
+      "srp_detour_ratio": 1.8,
+      "_srp_detour_ratio_说明": "SRP Settings.detour_ratio 默认 1.8 —— 绕行路径长超过直线 1.8 倍时改飞"
+    }
+  },
+
+  "tasks": [
+    {
+      "name": "T1_must_fly",
+      "start": [0.0, 0.0, 0.095],
+      "goal": [7.0, 0.0, 0.095],
+      "gates": [1],
+      "expect_mode": "Air",
+      "note": "关卡1：地面无解 ⇒ 必须选 Air。判据：mode == Air"
+    },
+    {
+      "name": "T2_must_turn",
+      "start": [7.0, 0.0, 0.095],
+      "goal": [14.5, 0.0, 0.095],
+      "gates": [2],
+      "expect_mode": null,
+      "note": "关卡2：飞不过也绕不过 ⇒ 必须转弯。判据不看 mode，看轨迹累计航向变化 ≥90°"
+    },
+    {
+      "name": "T3_choice",
+      "start": [14.5, 0.0, 0.095],
+      "goal": [21.0, 0.0, 0.095],
+      "gates": [3],
+      "expect_mode": null,
+      "note": "关卡3：可绕可飞 ⇒ 决策点。期望随 gate3 宽度在 Ground/Air 之间翻转"
+    },
+    {
+      "name": "T4_slope",
+      "start": [21.0, 0.0, 0.3],
+      "goal": [28.5, 0.0, 2.4],
+      "gates": [4],
+      "expect_mode": "Air",
+      "note": "关卡4：斜坡+平台。⚠️ 目标高度必须 2.4 而不是平台面 1.915——实测 1.915 时机身下沿(1.835)离平台顶(1.804)只有 0.031 m，A* 直接报 ground and air A* failed。抬到 2.4 后立刻可行。注意实测 reason 是 elevated_goal（目标在高处）而非 ground_excessive_detour —— 要真正测 detour_ratio 翻转应该调 gate3 宽度，见 decision_probe"
+    },
+    {
+      "name": "T_all",
+      "start": [0.0, 0.0, 0.095],
+      "goal": [21.0, 0.0, 0.095],
+      "gates": [1, 2, 3],
+      "expect_mode": null,
+      "note": "完整任务：前三段连续决策（斜坡另算，因为终点高度不同）"
+    }
+  ],
+
+  "check": {
+    "min_total_turn_deg": 90.0,
+    "_turn_说明": "T2 的累计航向变化下限；达不到说明这条任务根本没转弯，实验无效",
+    "min_gate_clearance_m": 0.35,
+    "_clearance_说明": "经过关卡时轨迹与障碍表面的最小余隙（≥ 机身半径 0.28 + 余量）",
+    "tol_pos_m": 0.001,
+    "tol_vel_mps": 0.01,
+    "tol_acc_mps2": 0.05,
+    "max_h_speed_mps": 1.0,
+    "max_acc_mps2": 2.0
+  },
+
+  "srp": {
+    "_说明": "让 SRP 在指定世界跑规划，抓 HybridTrajectory 的 mode 与 reason",
+    "container": "srp-jazzy",
+    "workspace": "/work/srp",
+    "run_root": "/work/srp_runs",
+    "domain_id": 49,
+    "gz_partition": "p4_mission_cap",
+    "trajectory_topic": "/navigation/minco_trajectory",
+    "trajectory_type": "air_ground_nav_interfaces/msg/HybridTrajectory",
+    "goal_topic": "/navigation/goal_pose",
+    "settle_s": 25,
+    "publish_retries": 5
+  },
+
+  "track": {
+    "_说明": "PX4 SITL 实飞（复用 007 的 px4_track）",
+    "port": 18570,
+    "local": 14563,
+    "sitl_script": "../../scripts/run_sitl.sh",
+    "world": "p4_mission",
+    "wait_ready_s": 90,
+    "takeoff_alt_m": 1.0,
+    "rate_hz": 50.0,
+    "type_mask": 2048,
+    "_type_mask_说明": "只忽略 yaw_rate(2048)。⚠️ 绝不能加 force(512)：会触发 PX4 非法组合判定并整帧丢包（实测掉高 1.09 m）",
+    "pre_hover_s": 3.0,
+    "pre_hover_tol_m": 0.2,
+    "err_abort_m": 1.0,
+    "abort_persist_s": 1.5
+  },
+
+  "paths": {
+    "px4_root": "/home/yuan/PX4-Autopilot",
+    "px4_worlds": "Tools/simulation/gz/worlds"
+  }
+}
