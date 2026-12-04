@@ -50,7 +50,7 @@ import arm_steer_ab as AB                                   # noqa: E402
 import ground_follow as GF                                  # noqa: E402
 import px4_track                                            # noqa: E402
 import run as RUN                                           # noqa: E402
-from drive_controller import McBackend, MavBackend          # noqa: E402
+from drive_controller import McBackend, MavBackend, GD_MAX_SPEED   # noqa: E402
 from px4_track import (M_MAIN_AUTO, M_MAIN_POSCTL,          # noqa: E402
                        M_SUB_TAKEOFF, ensure_mode)
 from trajectory import Trajectory                           # noqa: E402
@@ -124,8 +124,10 @@ def main() -> int:
     ap.add_argument("--plan-land", default=None)
     ap.add_argument("--skip-ground", action="store_true", help="跳过地面段")
     ap.add_argument("--ground-speed", type=float, default=1.0)
-    ap.add_argument("--drive-after", type=float, default=1.5,
-                    help="触地后再直行多少秒（0=不走）")
+    ap.add_argument("--drive-after", type=float, default=4.0,
+                    help="触地后再行驶多少秒（0=不走）")
+    ap.add_argument("--handover-speed", type=float, default=0.36,
+                    help="触地交接速度 m/s，应与 MINCO 终端水平速度一致，避免落地减速")
     ap.add_argument("--align-yaw", action="store_true", default=True,
                     help="起飞前先在地面把车头转到降落计划的首帧航向")
     ap.add_argument("--no-align-yaw", dest="align_yaw", action="store_false")
@@ -238,6 +240,20 @@ def main() -> int:
         stream, align = RUN._build_stream(cfg, land)
         rows = stream["rows"]
         say(f"  指令流 {len(rows)} 帧 @ {cfg['bridge']['ctrl_hz']:.0f} Hz")
+
+        # ⚠️ **触地前就要把摇杆打到位**，否则一触地就会被“锁轮”刹停。
+        #    ground_drive::driveWheels() 只读 manual_control_setpoint；
+        #    005 已实测：接地瞬间没有摇杆输入会把 0.5 m/s 直接刹掉 25%。
+        #    2026-12-05 实测：原版在触地后才泵 0.8 s 再给指令，视觉上就是
+        #    “带着 0.36 m/s 飞下来，落地突然停住，然后重新起步”。
+        #    Offboard 下 MANUAL_CONTROL 会被忽略，所以提前发是无害的；
+        #    触地切到 AUTO.EXTERNAL1 的那一刻，指令已经在等着了。
+        hs = float(args.handover_speed)
+        mav.mc_fwd = hs / GD_MAX_SPEED
+        mav.mc_steer = 0.0
+        say(f"  预置触地后前进速度 {hs:.2f} m/s（mc_fwd="
+            f"{mav.mc_fwd:.3f}），使触地→轮驱无减速")
+
         tracker.track(
             rows, rate_hz=float(cfg["track"]["rate_hz"]),
             err_abort_m=float(cfg["track"]["err_abort_m"]),
@@ -253,18 +269,17 @@ def main() -> int:
         say(f"  触地：水平 {td.get('h', float('nan')):.3f} m/s，"
             f"法向 {td.get('vz', float('nan')):.3f} m/s")
 
-        # ---- 触地后短距离直行（验证交接）----
+        # ---- 触地后继续行驶（验证交接，且不能停一下）----
         if args.drive_after > 0:
-            say(f"\n  触地后直行 {args.drive_after:.1f} s")
-            mav.mc_aux2 = 1.0
-            mav.pump(0.8)
+            say(f"\n  触地后继续直行 {args.drive_after:.1f} s @ {hs:.2f} m/s")
+            mav.mc_aux2 = 1.0        # 不再 pump 等：摇杆已经在流，一拍就生效
             mc = McBackend(mav)
             t0 = time.time()
             while time.time() - t0 < args.drive_after:
-                mc.send(0.4, 0.0)
+                mc.send(hs, 0.0)
                 time.sleep(0.05)
             mc.send(0.0, 0.0)
-            mav.pump(0.5)
+            mav.pump(0.6)
 
         say("\n══ 全链路完成 ══")
         say(f"  ① 地面段  {'（已跳过）' if args.skip_ground else ('✅ 5/5' if g['all_ok'] else '⚠️')}")
