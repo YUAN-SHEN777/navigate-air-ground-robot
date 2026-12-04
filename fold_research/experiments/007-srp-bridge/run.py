@@ -322,7 +322,11 @@ def extract_longest(raw_host: str, out_host: str, start_tol: float = 0.15,
     counts = [sum(1 for dd in row if dd <= start_tol) for row in dist]
     top = max(counts)
     seed = min(i for i, c in enumerate(counts) if c == top)   # 并列取最早
-    cand = [rows[j] for j, dd in enumerate(dist[seed]) if dd <= start_tol]
+    # ⚠️ `r["i"]` 是**过滤前**的块下标，而 `dist[seed]` 只有**过滤后**的长度。
+    #    落地段按 land_at_goal 筛掉 1 块后，best["i"] 可能越界
+    #    （2026-12-05 实测：2 → 1 块后直接 IndexError 把 capture 打断）。
+    #    所以候选里同时带上「过滤后的位置」k。
+    cand = [(k, rows[k]) for k, dd in enumerate(dist[seed]) if dd <= start_tol]
     ref = starts[seed]
 
     # 簇内取**最早发布的那一条**，不取最长也不取最短。
@@ -334,7 +338,7 @@ def extract_longest(raw_host: str, out_host: str, start_tol: float = 0.15,
     #     plan_id=2  41.39 s  均速 0.079 m/s   ← 优化器没收敛的退化解
     #     plan_id=3  11.21 s  均速 0.277 m/s   ← 正常
     # 取最长会选中那条退化解，量出来的时长/曲率完全不可比。
-    best = min(cand, key=lambda r: r["i"])
+    best_k, best = min(cand, key=lambda kr: kr[1]["i"])
 
     # 把簇内所有候选连同均速列出来，便于人工核对是否选到了退化解
     def _mean_speed(r) -> float:
@@ -346,7 +350,7 @@ def extract_longest(raw_host: str, out_host: str, start_tol: float = 0.15,
     cluster = [{"plan_id": r["plan_id"], "duration_s": round(r["dur"], 3),
                 "mean_speed_mps": _mean_speed(r),
                 "start_xy": [round(float(x), 3) for x in r["start"][:2]]}
-               for r in cand]
+               for _, r in cand]
     speeds = [c["mean_speed_mps"] for c in cluster]
     chosen_speed = cluster[[c["plan_id"] for c in cluster].index(best["plan_id"])]["mean_speed_mps"]
     # 只有"明显偏离"才算退化（阈值 0.6 倍）。空中轨迹含垂直爬升段，均速天然偏低，
@@ -361,7 +365,7 @@ def extract_longest(raw_host: str, out_host: str, start_tol: float = 0.15,
 
     traj = Trajectory.from_yaml(out_host)
     origin = {"enu": [round(float(x), 4) for x in ref],
-              "dist_to_mission_start_m": round(dist[seed][best["i"]], 4),
+              "dist_to_mission_start_m": round(dist[seed][best_k], 4),
               "n_candidates": len(cand), "n_blocks": len(rows),
               "cluster": cluster}
     return {

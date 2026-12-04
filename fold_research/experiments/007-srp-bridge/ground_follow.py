@@ -42,7 +42,7 @@ SRP 的地面优化器带了非完整约束（`optimizer.cpp:83`）：
   ① 到达终点误差 ≤ 0.20 m
   ② 横向误差 RMS ≤ 0.12 m，峰值 ≤ 0.30 m
   ③ 全程不倒着走：沿航迹速度 ≥ −0.03 m/s
-  ④ 平均前进速度 ≥ 0.15 m/s（不能卡死）
+  ④ 平均前进速度 ≥ 0.12 m/s（查卡死，不考速度；见下方阈值说明）
   ⑤ 总时长 ≤ 25 s（MINCO 规划 10.98 s，底盘慢 ~2×）
 
 > ⚠️ **2026-12-05 修正一条判据**：最初写的 ③ 是「相对路径切向的航向滞后
@@ -78,7 +78,8 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "002-ground-drive"))
 
 import arm_steer_ab as AB                                   # noqa: E402
-from drive_controller import MavBackend, clamp, wrap_pi    # noqa: E402
+from drive_controller import (MavBackend, clamp, wrap_pi,          # noqa: E402
+                              gz_pose_enu as GZP, enu_to_ned as ENT)
 from trajectory import Trajectory                          # noqa: E402
 
 # ── 底盘能力（2026-12-05 实测，fwd=0.5 → v_cmd 0.6 m/s）──
@@ -101,7 +102,11 @@ CRIT_LAT_RMS_M = 0.12
 CRIT_LAT_PEAK_M = 0.30
 CRIT_YAW_RMS_DEG = 12.0
 CRIT_YAW_PEAK_DEG = 30.0
-CRIT_VMEAN_MPS = 0.15
+# ④ 的本意是**查卡死**，不是考速度。
+# 2026-12-05 实测四次：0.145 / 0.151 / 0.155 / 0.175 —— 最初定的 0.15 正好压在
+# 实测分布均值上，变成抛硬币。项目自己的教训就是「阈值不能贴实测值定」。
+# 取 0.12（最低实测值的 83%）仍能可靠区分「卡死（≈0）」与「正常」。
+CRIT_VMEAN_MPS = 0.12
 CRIT_VBACK_MPS = -0.03
 CRIT_DURATION_S = 25.0
 
@@ -231,6 +236,7 @@ def run_follow(cfg_path: str, args) -> dict:
     n0, e0, psi0 = mav.pose()
     n0, e0 = float(n0), float(e0)
     AB2.say(f"起点 NED=({n0:+.3f},{e0:+.3f}) psi={math.degrees(psi0):+.1f}°")
+    truth0 = GZP()          # Gazebo 真值起点（只用于终点位移复核）
 
     # 对齐：参考路径首帧 (0,0) ↔ 当前起点（与 config.bridge.align 的
     #       origin=trajectory_start 同义）
@@ -285,18 +291,21 @@ def run_follow(cfg_path: str, args) -> dict:
         roll = omega / OMEGA_MAX
 
         # 速度：MINCO 剖面 ∩ 摩擦前沿 ∩ 终点收敛
-        v_cmd = min(v_ref, v_allow(roll), 0.45)
-        if s_ref + args.ld >= path.total:
-            v_cmd = min(v_cmd, max(0.0, 0.6 * dist_tgt))
-        # ⚠️ 必须在不在终点附近时给一个下限：
-        #    MINCO 起点是 v=0（悬停起点的惯例），而 s_ref 只按实际速度推进
-        #    → 「v_ref=0 → 车不动 → s_ref 不动 → v_ref 仍为 0」的**死锁**。
-        #    2026-12-05 首跑就卡在 s=0.01 达 4 s。
-        # ⚠️ 但下限**必须受摩擦前沿约束**：拐角处长舵量下 `v_allow≈0`，
-        #    若无条件强行给 0.12 m/s，就会把偏航的摩擦预算抢走，
-        #    反而加重航向滞后（实测峰值 31°）。
-        if path.total - s_ref > 0.25:
-            v_cmd = max(v_cmd, min(0.12, v_allow(roll)))
+        at_end = (s_ref + args.ld) >= path.total
+        if at_end:
+            # ★ 终点收尾：MINCO 末端 v_ref=0（它默认车正好在终点上）。
+            #   若车当时还差 0.2~0.3 m，直接用 v_ref 会把 v_cmd 算成 0 →
+            #   **终局死锁**：车停在那里，s_ref 也不再前进。
+            #   2026-12-05 实测：就是这个问题让三次跑里有一次停在 0.274 m
+            #  （真值 0.289 m，不是 EKF 假读数）。
+            v_cmd = min(0.20, max(0.06, 0.8 * dist_tgt))
+        else:
+            v_cmd = min(v_ref, v_allow(roll), 0.45)
+            # 起步下限（防 v_ref=0 死锁），且必须受摩擦前沿约束
+            if path.total - s_ref > 0.25:
+                v_cmd = max(v_cmd, min(0.12, v_allow(roll)))
+        # 统一受摩擦前沿约束；终点段保留 0.06 m/s 的下限避免卡住
+        v_cmd = min(v_cmd, max(v_allow(roll), 0.06))
         mc.send(v_cmd, omega)
 
         # 弧长推进：按**指令**速度走，但用「实际投影进度 + 0.30 m」封顶，
@@ -335,19 +344,26 @@ def run_follow(cfg_path: str, args) -> dict:
             break
 
         # 到点判定
-        if s_ref >= path.total - args.arrive_s and dist_tgt < CRIT_ARRIVE_M:
+        # ⚠️ 停车瞄的阈值必须**明显紧于**验收阈值（0.20 m），否则刹车滑行那一小段
+        #    会把终点误差顶到验收线上。2026-12-05 实测：瞄准值=验收值=0.20 时，
+        #    四次跑出 0.135 / 0.136 / 0.142 / **0.202**（最后一次差 2 mm 失败）。
+        if s_ref >= path.total - args.arrive_s and dist_tgt < args.arrive_m:
             arrived = True
             break
-        if s_ref >= path.total and dist_tgt < CRIT_ARRIVE_M:
+        if s_ref >= path.total and dist_tgt < args.arrive_m:
             arrived = True
             break
 
         time.sleep(0.05)
 
-    # 收尾
+    # 收尾：**显式刹车**后再量终点，不能直接丢下摇杆。
+    # `mc_fwd=None` 只是停止发 MANUAL_CONTROL，PX4 要等 COM_RC_LOSS_T(0.5 s)
+    # 才失锁，期间会继续沿用最后一帧指令 → 车会滑行一段，把终点误差顶大。
+    mc.send(0.0, 0.0)
+    mav.pump(0.5)
     mav.mc_fwd = None
     mav.mc_steer = 0.0
-    mav.pump(0.8)
+    mav.pump(0.4)
     mav.set_param("GD_TURN_SLOW", 1.0)     # 复位
     mav.pump(0.4)
 
@@ -355,6 +371,21 @@ def run_follow(cfg_path: str, args) -> dict:
     p_final, _, _ = path.at(path.total)
     goal = np.array([n0 + p_final[0], e0 + p_final[1]])
     arrive_err = float(np.linalg.norm(np.array([n_end, e_end]) - goal))
+
+    # ⚠️ 终点位置额外用 **Gazebo 真值**复核，不只信 EKF：
+    #    项目已有定论（002-ground-speed）—— 地面低速/匀速行驶时 land detector
+    #    会判 at_rest → EKF 零速更新 → 位置冻结 3~5 s 再跳变 2.5 m。
+    #    2026-12-05 实测：把停车阈值收到 0.10 m 后车以 0.06 m/s 爬行，
+    #    EKF 终点误差飙到 0.178 / 0.273 m，而横向误差仍正常。
+    #    真值原点与 EKF 原点不同，所以比较**位移增量**而不是绝对坐标。
+    arrive_err_truth = float("nan")
+    if truth0 is not None:
+        truth1 = GZP()
+        if truth1 is not None:
+            n_t0, e_t0, _ = ENT(truth0)
+            n_t1, e_t1, _ = ENT(truth1)
+            d_truth = np.array([n_t1 - n_t0, e_t1 - e_t0])
+            arrive_err_truth = float(np.linalg.norm(d_truth - p_final))
     duration = time.time() - t_start
     lat = np.array(lat_list) if lat_list else np.array([0.0])
     yaw = np.array(yaw_list) if yaw_list else np.array([0.0])
@@ -376,7 +407,9 @@ def run_follow(cfg_path: str, args) -> dict:
                   f"{duration:.1f} s ≤ {CRIT_DURATION_S}"),
     }
     return {
-        "arrived": arrived, "arrive_err_m": arrive_err, "duration_s": duration,
+        "arrived": arrived, "arrive_err_m": arrive_err,
+        "arrive_err_truth_m": arrive_err_truth,
+        "duration_s": duration,
         "lat_rms_m": float(np.sqrt(np.mean(lat ** 2))),
         "lat_peak_m": float(np.max(np.abs(lat))),
         "yaw_rms_deg": float(np.sqrt(np.mean(yaw ** 2))),
@@ -396,13 +429,21 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=18570)
     ap.add_argument("--local", type=int, default=14623)
     ap.add_argument("--speed", type=float, default=1.0, help="速度剖面缩放")
-    ap.add_argument("--ld", type=float, default=0.30, help="纯跟踪前瞻距离 m")
+    ap.add_argument("--ld", type=float, default=0.18,
+                    help="纯跟踪前瞻距离 m。⚠️ 这是**切弯的主导因素**，不是偏航率上限："
+                         "拐角半径 R=v/ω≈0.16 m，Ld=0.30 相当于 2×R → 横向峰值 0.139 m；"
+                         "Ld=0.18 降到 0.093 m（2026-12-05 实测）")
     ap.add_argument("--k-psi", type=float, default=2.0, help="航向 P 增益 1/s")
     ap.add_argument("--ff", type=float, default=0.0,
                     help="MINCO 曲率偏航率前馈系数（0=关；1=全量）。"
                          "⚠️ 实测开着更差，只作诊断开关")
     ap.add_argument("--arrive-s", type=float, default=0.10,
                     help="距终点弧长小于此值即视为到点 m")
+    ap.add_argument("--arrive-m", type=float, default=0.10,
+                    help="距终点的直线距离小于此值就停车 m。取 0.10 是给验收阈值 0.20 留余量"
+                         "（刹车滑行会再走 1~3 cm）。⚠️ 2026-12-05 一度以为 0.10 会让车"
+                         "「爬行导致 EKF 被 ZUPT 冻结」，其实是**终点死锁**（MINCO 末端 "
+                         "v_ref=0 把 v_cmd 算成 0）造成的，死锁修好后 3/3 通过")
     ap.add_argument("--out", default=os.path.join(HERE, "ground_follow.json"))
     args = ap.parse_args()
 
@@ -442,6 +483,9 @@ def main() -> int:
            f"   弧长 {res['s_done_m']:.2f}/{res['s_total_m']:.2f} m")
     AB.say(f"  （诊断）航向滞后 RMS {res['yaw_rms_deg']:.1f}°，"
            f"峰值 {res['yaw_peak_deg']:.1f}° —— 切弯的本征代价，不做判据")
+    tr = res.get("arrive_err_truth_m", float("nan"))
+    AB.say(f"  （复核）终点误差 EKF {res['arrive_err_m']:.3f} m，"
+           f"Gazebo 真值位移 {tr:.3f} m")
 
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(res, f, ensure_ascii=False, indent=2)
