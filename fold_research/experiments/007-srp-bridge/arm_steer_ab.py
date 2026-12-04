@@ -79,7 +79,7 @@ def say(msg: str) -> None:
 
 
 # ─────────────────────────── SITL ───────────────────────────
-def start_sitl(log_path: str):
+def start_sitl(log_path: str, world: str | None = None):
     scripts = os.path.join(ROOT, "scripts")
     say("清理残留 PX4 / Gazebo …")
     subprocess.run(["bash", os.path.join(scripts, "stop.sh")],
@@ -87,6 +87,9 @@ def start_sitl(log_path: str):
     say(f"启动 SITL（日志 {log_path}）…")
     env = dict(os.environ)
     env.setdefault("HEADLESS", "1")
+    if world:
+        env["WORLD"] = world          # run_sitl.sh: WORLD="${WORLD:-airground}"
+        say(f"  世界：{world}")
     lf = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
         ["bash", os.path.join(scripts, "run_sitl.sh")],

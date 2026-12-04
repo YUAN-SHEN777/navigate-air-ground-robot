@@ -123,6 +123,14 @@ def main() -> int:
     ap.add_argument("--plan-ground", default=None)
     ap.add_argument("--plan-land", default=None)
     ap.add_argument("--skip-ground", action="store_true", help="跳过地面段")
+    ap.add_argument("--world", default="airground",
+                    help="PX4 执行世界的名字。默认 airground（只有地面，是历来验证用的）；"
+                         "用 airground_obstacles 会带上 SRP 规划世界的 4 条障碍。\n"
+                         "⚠️ 用障碍世界时会暴露一个已知问题：本脚本把 plan_land "
+                         "平移到机器人当前位置，落点可能落在 flight_barrier 里"
+                         "（实测 t=4.02 s 水平误差 0.368 m，擦着 0.7 m 的墙落下）。"
+                         "正确做法是按任务序列用**绝对坐标**依次执行 ground→air→land，"
+                         "那是 008 混合轨迹执行要做的事。")
     ap.add_argument("--ground-speed", type=float, default=1.0)
     ap.add_argument("--drive-after", type=float, default=4.0,
                     help="触地后再行驶多少秒（0=不走）")
@@ -167,7 +175,7 @@ def main() -> int:
 
     proc = lf = None
     if not args.no_launch:
-        proc, lf = AB.start_sitl("/tmp/sitl_full_chain.log")
+        proc, lf = AB.start_sitl("/tmp/sitl_full_chain.log", world=args.world)
 
     mav = None
     try:
