@@ -177,6 +177,26 @@
     "_说明": "来自 air_ground_navigation/TEST_WORLD.md 的 SDF 描述",
     "obstacles": [
       {
+        "name": "地面绕行方块",
+        "x0": 0.45,
+        "x1": 0.85,
+        "y0": -1.05,
+        "y1": -0.55,
+        "z0": 0.0,
+        "z1": 0.6,
+        "_说明": "ground_detour_block，正好压在 START→G1 的直线上（直线过 0.65,-0.79）"
+      },
+      {
+        "name": "地面绕柱方块",
+        "x0": 0.15,
+        "x1": 0.85,
+        "y0": 1.75,
+        "y1": 2.45,
+        "z0": 0.0,
+        "z1": 0.8,
+        "_说明": "ground_slalom_block，在当前任务路径北侧，本轮未经过"
+      },
+      {
         "name": "中央长墙",
         "x0": 2.4,
         "x1": 2.8,
@@ -230,7 +250,8 @@
       ]
     },
     "wall_clearance_min_m": 0.1,
-    "_clearance_说明": "轨迹穿越障碍正上方时，与障碍顶面之间至少应留这么多余隙"
+    "_clearance_说明": "轨迹穿越障碍正上方时，与障碍顶面之间至少应留这么多余隙",
+    "_obstacles_说明": "2026-12-05 从 bringup/worlds/hybrid_navigation_test.sdf 逐条核对补全：此前只列了中央长墙与悬空梁，漏了 ground_detour_block —— 它压在 START→G1 直线上，是地面段走 L 形的唯一原因（把路径图误读成「路径诡异」）"
   },
   "plot": {
     "dpi": 130,
