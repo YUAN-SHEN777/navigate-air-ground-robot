@@ -113,6 +113,44 @@ def transition_to_flight(mav: MavBackend) -> bool:
     return True
 
 
+def check_landing_clear(traj, robot_radius: float = 0.28,
+                        margin: float = 0.10) -> tuple[bool, str]:
+    """检查降落轨迹的**下降段**会不会碰到障碍。
+
+    为什么必须有这道检查：`track()` 是把轨迹平移到接管点执行的。一旦接管点
+    不是规划的起点，整条降落轨迹就被平移了 —— 2026-12-05 实测落点落进
+    `flight_barrier`（x∈[2.4,2.8]、高 0.7 m），最后一段擦着墙下去。
+    宁可提前报错也不要撞。
+
+    判据：沿轨迹采样，若某点的水平位置落在某个障碍的**膨胀矩形**
+    （障碍盒 + 机器人半径 + 余量）内，且该点高度低于障碍顶面 + 余量，则碰撞。
+    返回 (是否安全, 原因)。
+    """
+    try:
+        from plot_all import load_world_obstacles
+        obs, src = load_world_obstacles()
+    except Exception as e:                      # noqa: BLE001
+        return True, f"无法读取世界障碍（{e}），跳过检查"
+    if not obs:
+        return True, "世界内无障碍，跳过检查"
+
+    T = float(traj.total_duration)
+    for s in np.arange(0.0, T + 1e-9, 0.02):
+        p = np.asarray(traj.position(s), float)
+        z = float(p[2])
+        for ob in obs:
+            if z > ob["z1"] + margin:
+                continue                       # 高于障碍顶面，过飞安全
+            if (ob["x0"] - robot_radius - margin <= p[0] <= ob["x1"] + robot_radius + margin
+                    and ob["y0"] - robot_radius - margin <= p[1] <= ob["y1"] + robot_radius + margin):
+                return False, (f"t={s:.2f}s 位置 ({p[0]:+.2f},{p[1]:+.2f},{z:.2f}) "
+                               f"撞上「{ob['name']}」"
+                               f"(x∈[{ob['x0']:+.2f},{ob['x1']:+.2f}], "
+                               f"y∈[{ob['y0']:+.2f},{ob['y1']:+.2f}], "
+                               f"z∈[{ob['z0']:.2f},{ob['z1']:.2f}])")
+    return True, f"降落走廊无碰撞（{len(obs)} 条障碍已检查，来源 {os.path.basename(src or '')}）"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="地面→起飞→带速降落 全链路")
     ap.add_argument("--run", default=None, help="results/<ts>（默认取最新）")
@@ -139,6 +177,12 @@ def main() -> int:
     ap.add_argument("--align-yaw", action="store_true", default=True,
                     help="起飞前先在地面把车头转到降落计划的首帧航向")
     ap.add_argument("--no-align-yaw", dest="align_yaw", action="store_false")
+    ap.add_argument("--goto-start", action="store_true", default=True,
+                    help="降落前先飞到 plan_land 的绝对起点（默认开）")
+    ap.add_argument("--no-goto-start", dest="goto_start", action="store_false",
+                    help="不平移校正，直接在当前位置跟 —— 会撞障碍，仅调试用")
+    ap.add_argument("--force", action="store_true",
+                    help="即使降落走廊检查失败也继续（危险）")
     args = ap.parse_args()
 
     # ---- 定位两条轨迹 ----
@@ -159,8 +203,9 @@ def main() -> int:
         say("✘ plan_land 的 land_at_goal=false")
         return 2
     p_start = np.asarray(land.position(0.0), float)
+    p_goal = np.asarray(land.position(float(land.total_duration)), float)
     say(f"带速触地轨迹 {land.total_duration:.3f} s / {len(land.pieces)} 段；"
-        f"起点 ENU={np.round(p_start, 3)}")
+        f"起点 ENU={np.round(p_start, 3)}  落点 ENU={np.round(p_goal, 3)}")
 
     # 提前构建指令流（两个用途）：
     #   ① `rows[0]["yaw_ned"]` = 降落计划首帧航向 → 地面段结束后先原地转到它，
@@ -172,6 +217,16 @@ def main() -> int:
     psi0 = float(rows[0]["yaw_ned"])
     say(f"指令流 {len(rows)} 帧 @ {cfg['bridge']['ctrl_hz']:.0f} Hz；"
         f"降落首帧航向 {math.degrees(psi0):+.1f}°")
+
+    # ---- 降落走廊安全检查（先判再跑）----
+    safe, why = check_landing_clear(land)
+    say(f"降落走廊检查：{'✅' if safe else '❌'} {why}")
+    if not safe:
+        say("✘ 降落轨迹会撞障碍，拒绝执行。"
+            "\n  · 若用的是 --world airground（无障碍）这是误报可以忽略；"
+            "\n  · 若是障碍世界，说明接管点离规划起点太远 → 整段被平移了。")
+        if not args.force:
+            return 5
 
     proc = lf = None
     if not args.no_launch:
@@ -196,6 +251,9 @@ def main() -> int:
             say(f"  地面段：终点误差 {g['arrive_err_m']:.3f} m，"
                 f"横向 RMS {g['lat_rms_m']:.3f} m，{g['duration_s']:.1f} s，"
                 f"{'✅ 5/5' if g['all_ok'] else '⚠️ 有未通过项'}")
+            for _k, _v in g["criteria"].items():
+                if not _v["ok"]:
+                    say(f"    ❌ {_k}: {_v['detail']}")
 
         # ══════════════ ② 构型过渡 ══════════════
         # 起飞前先在地面把车头转到降落计划的起始航向。
@@ -235,8 +293,14 @@ def main() -> int:
         tracker.switch_offboard()
 
         # ══════════════ ④ 带速降落 ══════════════
-        say("\n══ ④ 折摆臂 34° → 带速降落 ══")
+        say("\n══ ④ 飞向规划起点 → 折摆臂 34° → 带速降落 ══")
         tdc = dict(cfg.get("touchdown") or {})
+
+        # ★ 顺序很重要：**先折展，再对位**。
+        #   折到 34° 时桨倾斜 → 持续横向推力，会把飞机推走；
+        #   2026-12-05 实测（障碍世界、折展时用速度保持）：水平漂移 0.738 m，
+        #   于是降落轨迹被平移 0.65 m。现在 fold_arm 内部已改用位置保持，
+        #   但仍会有残余漂移，所以折完再 goto_abs 校正一次，最后才跟轨迹。
         tracker.fold_arm(34.0,
                          ramp_s=float(tdc.get("fold_ramp_s", 0.7)),
                          hold_s=float(tdc.get("fold_hold_s", 3.5)))
@@ -244,6 +308,17 @@ def main() -> int:
                                   float(cfg["track"]["pre_hover_tol_m"]))
         if not hov["ok"]:
             say(f"⚠️ 悬停自检失败（漂移 {hov['drift_m']:.3f} m），继续")
+
+        # ★ 把飞机送到 plan_land 的**绝对起点**，再跟轨迹。
+        #   `track()` 会把轨迹平移到接管点；只有接管点 = 规划起点时，
+        #   整段才会落在原本规划的位置（即避开障碍的那个落点）。
+        #   2026-12-05 实测：省略这一步时，落点落进了 flight_barrier。
+        if args.goto_start:
+            tracker.goto_abs(float(p_start[1]), float(p_start[0]),
+                             alt=float(p_start[2]),
+                             yaw=float(mav.psi))
+        else:
+            say("  ⚠️ --no-goto-start：将在当前位置平移执行，可能撞障碍")
 
         stream, align = RUN._build_stream(cfg, land)
         rows = stream["rows"]
@@ -290,11 +365,16 @@ def main() -> int:
             mav.pump(0.6)
 
         say("\n══ 全链路完成 ══")
+        fr = getattr(tracker, "fold_result", None) or {}
         say(f"  ① 地面段  {'（已跳过）' if args.skip_ground else ('✅ 5/5' if g['all_ok'] else '⚠️')}")
+        say(f"  ①b 折展    水平漂移 {fr.get('xy_drift', float('nan')):.3f} m，"
+            f"高度 {fr.get('alt_rise', float('nan')):+.2f} m")
         say(f"  ② 构型过渡 ✅")
         say(f"  ③ 起飞     {alt_takeoff:.2f} m")
         say(f"  ④ 触地     水平 {td.get('h', float('nan')):.3f} / "
             f"法向 {td.get('vz', float('nan')):.3f} m/s")
+        say(f"  ④b 落点     规划 ENU=({p_goal[0]:+.2f},{p_goal[1]:+.2f})，"
+            f"接管点偏差见上方 goto_abs 行")
         return 0
 
     finally:

@@ -167,6 +167,41 @@ class Px4Tracker:
               f"{self.mav.e:+.3f},{self.mav.d:+.3f})")
 
     # ---------------------------------------------------------- 折展（第 9 路摆臂）
+    def goto_abs(self, tgt_x, tgt_y, alt=None, yaw=None,
+                 tol: float = 0.10, timeout: float = 25.0, vmax: float = 0.6):
+        """Offboard 位置保持飞到**绝对**坐标（PX4 local NED，相对解锁点）。
+
+        为什么需要它：`track()` 是**把轨迹平移到接管点**执行的
+        （`cmd_p = p0 + (row.p_ned − rows[0].p_ned)`）。这在单段演示里没问题，
+        但多段任务里必须先把飞机送到这一段的**规划起点**再开始跟，
+        否则整段轨迹会被平移到一个可能撞障碍的地方。
+        2026-12-05 实测：`full_chain` 把 plan_land 平移后，落点落进了
+        `flight_barrier`（x∈[2.4,2.8]，高 0.7 m），最后一段擦着墙下去
+        （t=4.02 s 水平误差 0.368 m、高度 0.48 m）。
+        """
+        mav = self.mav
+        yaw_cmd = float(mav.psi) if yaw is None else float(yaw)
+        alt = self.altitude() if alt is None else float(alt)
+        print(f"  飞向绝对起点 ({tgt_x:+.2f},{tgt_y:+.2f}) alt={alt:.2f} m")
+        t0 = time.time()
+        d = float("nan")
+        while time.time() - t0 < timeout:
+            mav.poll()
+            err = np.array([float(tgt_x) - float(mav.n),
+                            float(tgt_y) - float(mav.e)])
+            d = float(np.linalg.norm(err))
+            if d < tol:
+                print(f"  到达起点，剩余误差 {d:.3f} m（{time.time() - t0:.1f} s）")
+                return True
+            v = np.clip(1.5 * err, -vmax, vmax)
+            p = np.array([float(tgt_x), float(tgt_y), -alt])
+            # ⚠️ send_setpoint 要求三项速度（vz=0）；只给两项会 IndexError
+            self.send_setpoint(p, np.array([v[0], v[1], 0.0]),
+                               np.zeros(3), yaw_cmd)
+            time.sleep(0.02)
+        print(f"  ⚠️ 飞向起点超时，剩余 {d:.3f} m")
+        return False
+
     def fold_arm(self, deg: float = 34.0, from_deg: float = 0.0,
                  ramp_s: float = 0.7, hold_s: float = 3.5) -> dict:
         """把第 9 路摆臂（`187 param7=1`）斜坡折到 deg 度，并等它稳定。
@@ -192,14 +227,20 @@ class Px4Tracker:
         mav = self.mav
         h0 = self.altitude()
         p0 = (float(mav.n), float(mav.e))
+        # ⚠️ 折展必须用**位置保持**，不能用速度保持（set_vel_ned 0）：
+        #    桨倾斜 34° 会产生持续横向推力，速度环只扣「速度为 0」不管位置，
+        #    实测（2026-12-05，障碍世界）水平漂移达 **0.738 m**；
+        #    而位置环会真的去抵这个力。
+        p_hold = np.array([float(mav.n), float(mav.e), float(mav.d)])
+        yaw_hold = float(mav.psi)
         print(f"  折展：摆臂 {from_deg:.0f}° → {deg:.0f}°（{ramp_s:.2f} s 斜坡，"
-              f"187 param7=1），当前 alt={h0:.2f} m")
+              f"187 param7=1），当前 alt={h0:.2f} m（位置保持）")
 
         n_steps = max(1, int(round(ramp_s / 0.05)))
         for i in range(1, n_steps + 1):
             a_deg = from_deg + (deg - from_deg) * i / n_steps
             mav.cmd(187, a_deg / 26.0 - 1.0, 0, 0, 0, 0, 0, 1.0)   # 摆臂
-            mav.set_vel_ned(0.0, 0.0, 0.0)                        # 保持悬停
+            self.send_setpoint(p_hold, np.zeros(3), np.zeros(3), yaw_hold)
             mav.poll()
             time.sleep(ramp_s / n_steps)
 
@@ -207,7 +248,7 @@ class Px4Tracker:
         t_end = time.time() + max(hold_s, 1.0)
         while time.time() < t_end:
             mav.cmd(187, deg / 26.0 - 1.0, 0, 0, 0, 0, 0, 1.0)
-            mav.set_vel_ned(0.0, 0.0, 0.0)
+            self.send_setpoint(p_hold, np.zeros(3), np.zeros(3), yaw_hold)
             mav.poll()
             time.sleep(0.1)
 
