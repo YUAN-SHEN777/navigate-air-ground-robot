@@ -207,7 +207,8 @@ class Path:
         return float(self.s[i])
 
 
-def run_follow(cfg_path: str, args) -> dict:
+def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
+    """跟完一条地面 MINCO 轨迹。`mav` 非 None 时复用已有连接（供全链路脚本调用）"""
     import arm_steer_ab as AB2
 
     traj = Trajectory.from_yaml(cfg_path)
@@ -215,11 +216,12 @@ def run_follow(cfg_path: str, args) -> dict:
     AB2.say(f"参考路径：{path.T:.2f} s / 弧长 {path.total:.3f} m / "
             f"规划 v_max {path.speed.max():.3f} m/s（缩放 {args.speed:.2f}）")
 
-    mav = MavBackend(port=args.port, local=args.local)
-    AB2.say(f"等待 SITL 就绪（@{args.port}）…")
-    if not mav.wait_ready(timeout=90.0):
-        raise RuntimeError("SITL 90 s 内未就绪")
-    AB2.say("✔ SITL 就绪")
+    if mav is None:
+        mav = MavBackend(port=args.port, local=args.local)
+        AB2.say(f"等待 SITL 就绪（@{args.port}）…")
+        if not mav.wait_ready(timeout=90.0):
+            raise RuntimeError("SITL 90 s 内未就绪")
+        AB2.say("✔ SITL 就绪")
 
     # 参数：GD_TURN_SLOW=0 —— 由本脚本 v_allow() 显式限速，避免两层缩放
     for k, v in (("GD_YAW_GAIN", GD_YAW_GAIN), ("GD_MAX_SPEED", GD_MAX_SPEED),

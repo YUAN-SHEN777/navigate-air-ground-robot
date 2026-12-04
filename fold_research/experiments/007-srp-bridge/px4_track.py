@@ -106,8 +106,12 @@ def ensure_mode(mav, main: int, sub: int, tag: str, tries: int = 6) -> bool:
 class Px4Tracker:
     """在 PX4 上执行一条 NED 指令流并记录跟踪误差"""
 
-    def __init__(self, port: int, local: int, type_mask: int = TYPE_MASK_POS_VEL_YAW):
-        self.mav = MavBackend(port=port, local=local)
+    def __init__(self, port: int, local: int, type_mask: int = TYPE_MASK_POS_VEL_YAW,
+                 mav=None):
+        # `mav` 非 None 时复用已有连接（全链路演示需要地面与飞行段共用
+        # **同一个** MavBackend：PX4 是 UDP 服务器，只向最后一个源端口发遥测，
+        # 开两个 socket 会有一个收不到数据）。
+        self.mav = mav if mav is not None else MavBackend(port=port, local=local)
         self.mav.mc_fwd = None          # 默认不发 MANUAL_CONTROL（P3 的教训）
         self.type_mask = int(type_mask)
         self.p0_ned = None              # 接管点（NED）

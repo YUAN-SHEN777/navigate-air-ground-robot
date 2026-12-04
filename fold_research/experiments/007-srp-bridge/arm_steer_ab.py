@@ -145,13 +145,25 @@ def enter_ground_drive(mav: MavBackend, arm_deg: float,
     mav.pump(SERVO_WAIT_S)
 
     mav.cmd(187, 1.0, 0, 0, 0, 0, 0, float(ACT_MODE))   # 档位 → 135° 地面
-    mav.pump(1.8)
 
-    mav.cmd(176, 1.0, float(PX4_MAIN_AUTO), float(PX4_SUB_EXTERNAL1))
-    mav.pump(0.8)
+    # ⚠️ 必须**轮询重试**切模式，不能"等固定时间再发一次"。
+    #    ground_drive 的 arming gate 看的是**时间外推出来的档位角**
+    #    （`GD_SERVO_RATE` 默认 40 °/s，45°→135° 要 2.25 s），而这里只等 1.8 s
+    #    就会赶在门控放行之前发 176 → 被拒 → 卡在 AUTO.LOITER
+    #    （实测 custom_mode=0x03040000）。
+    #    2026-12-05：`start_gui.sh` 删掉 parameters.bson、回到纯默认参数后才暴露
+    #    （此前 bson 里可能存了更快的 GD_SERVO_RATE）。
+    good = False
+    for k in range(1, 13):
+        mav.cmd(176, 1.0, float(PX4_MAIN_AUTO), float(PX4_SUB_EXTERNAL1))
+        mav.pump(0.7)
+        if (mav.custom_mode or 0) == MODE_GROUND_DRIVE:
+            good = True
+            if k > 1:
+                say(f"  切 GROUND_DRIVE 成功（第 {k} 次，共等 {k * 0.7:.1f} s）")
+            break
 
     mode = mav.custom_mode or 0
-    good = (mode == MODE_GROUND_DRIVE)
     say(f"  armed={mav.armed}  custom_mode=0x{mode:08x}"
         + ("" if good else f"  ⚠️ 期望 0x{MODE_GROUND_DRIVE:08x}"))
     return good
