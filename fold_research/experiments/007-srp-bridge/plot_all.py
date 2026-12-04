@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 
 import numpy as np
@@ -45,6 +46,55 @@ SEGS = [
     ("plan_air.yaml",    "② 空中（3D MINCO）", "#2ca02c"),
     ("plan_land.yaml",   "④ 带速降落（3D MINCO）", "#d62728"),
 ]
+
+# 世界文件的可能位置（宿主机 bind mount / 容器内）
+WORLD_CANDIDATES = [
+    os.path.expanduser("~/srp_work/srp/air_ground_robot_simulation/"
+                       "bringup/worlds/hybrid_navigation_test.sdf"),
+    "/work/srp/air_ground_robot_simulation/bringup/worlds/"
+    "hybrid_navigation_test.sdf",
+]
+
+# SDF 里的英文名 → 图上的中文名（仅显示用）
+NAME_ZH = {
+    "ground_detour_block": "地面绕行方块",
+    "ground_slalom_block": "地面绕柱方块",
+    "flight_barrier": "中央长墙",
+    "air_beam": "悬空梁",
+}
+
+
+def load_world_obstacles(skip_prefix=("boundary_",)):
+    """**直接从仿真世界 SDF 读障碍**，不再手抄一份到 config。
+
+    为什么改：`config.scene.obstacles` 原来是手工维护的副本，2026-12-05
+    就因为只抄了 2 条、漏了 `ground_detour_block`，把“绕障碍的 L 形路径”
+    误读成“规划在瞎走”。单一份真相才不会漂。
+
+    返回 (obstacles, 来源路径)；找不到世界文件时返回 ([], None)。
+    """
+    for path in WORLD_CANDIDATES:
+        if not os.path.exists(path):
+            continue
+        txt = open(path, encoding="utf-8").read()
+        out = []
+        for m in re.finditer(r'<model name="([^"]+)">(.*?)</model>', txt, re.S):
+            name, body = m.group(1), m.group(2)
+            if name == "ground_plane" or any(name.startswith(p) for p in skip_prefix):
+                continue
+            pm = re.search(r"<pose[^>]*>([^<]+)</pose>", body)
+            sm = re.search(r"<box>\s*<size>([^<]+)</size>", body)
+            if not (pm and sm):        # 无 box 的（如 *_pad 地标）跳过
+                continue
+            p = [float(v) for v in pm.group(1).split()[:3]]
+            s = [float(v) for v in sm.group(1).split()[:3]]
+            out.append(dict(
+                name=NAME_ZH.get(name, name), sdf_name=name,
+                x0=p[0] - s[0] / 2, x1=p[0] + s[0] / 2,
+                y0=p[1] - s[1] / 2, y1=p[1] + s[1] / 2,
+                z0=p[2] - s[2] / 2, z1=p[2] + s[2] / 2))
+        return out, path
+    return [], None
 
 
 def load(path: str):
@@ -93,15 +143,27 @@ def main() -> int:
     ax4 = fig.add_subplot(2, 2, 4)
 
     # ---------- (a) 俯视 ----------
-    # ⚠️ 必须把**障碍**画出来，否则路径看着像“瞎走”：
-    #    场景里有一道横跨 y∈[−4.5,4.5]、高 0.7 m 的墙（x=2.6），
-    #    地面段只能呆在墙西侧；还有一根 1.4~1.9 m 的悬空梁。
+    # ⚠️ 障碍必须**从世界 SDF 读**，不能手抄：
+    #    2026-12-05 就因为 config 里那份副本只列了 2 条（漏了 ground_detour_block），
+    #    把“绕障碍的 L 形路径”误读成“规划在瞎走”。现在 SDF 是唯一真相，
+    #    config.scene.obstacles 只在读不到世界文件时兑底，且会交叉校验。
+    obs, world_src = load_world_obstacles()
     try:
         cfg = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
     except Exception:                                  # noqa: BLE001
         cfg = {}
     scene = cfg.get("scene") or {}
-    for ob in scene.get("obstacles") or []:
+    if obs:
+        print(f"障碍来源：{world_src}（{len(obs)} 条）")
+        cfg_obs = scene.get("obstacles") or []
+        if cfg_obs and len(cfg_obs) != len(obs):
+            print(f"  ⚠️ config.scene.obstacles 有 {len(cfg_obs)} 条，"
+                  f"与世界里的 {len(obs)} 条不一致 —— 以世界为准")
+    else:
+        obs = scene.get("obstacles") or []
+        print(f"⚠️ 读不到世界 SDF，兑底用 config.scene.obstacles（{len(obs)} 条）")
+
+    for ob in obs:
         x0, x1 = float(ob["x0"]), float(ob["x1"])
         y0, y1 = float(ob["y0"]), float(ob["y1"])
         z0, z1 = float(ob.get("z0", 0.0)), float(ob.get("z1", 0.0))
@@ -109,13 +171,13 @@ def main() -> int:
             ax1.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0,
                                         facecolor="0.45", edgecolor="k",
                                         alpha=0.55, zorder=0))
-            ax1.text((x0 + x1) / 2, y1 - 0.55, f"{ob['name']}\n高 {z1:.1f} m",
+            ax1.text((x0 + x1) / 2, y0 - 0.28, f"{ob['name']}\n{z1:.1f} m 高",
                      ha="center", fontsize=7, zorder=1)
-        else:              # 悬空→ 虚线框（不挡地面但挡飞行）
+        else:              # 悬空 → 虚线框（不挡地面但挡飞行）
             ax1.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False,
                                         ls="--", ec="k", lw=1.2, zorder=0))
-            ax1.text((x0 + x1) / 2, y1 + 0.35,
-                     f"{ob['name']}（悬空 {z0:.1f}~{z1:.1f} m）",
+            ax1.text((x0 + x1) / 2, y1 + 0.3,
+                     f"{ob['name']}（{z0:.1f}~{z1:.1f} m）",
                      ha="center", fontsize=7)
     b = scene.get("bounds") or {}
     if b:
