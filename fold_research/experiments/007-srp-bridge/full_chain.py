@@ -8,7 +8,7 @@
     ③ 起飞      AUTO.TAKEOFF 到 plan_land 起点上方 0.3 m
     ④ 带速降落  Offboard：折摆臂 34° → 跟 `plan_land.yaml`
                 （终端速度 (0.36, 0, −0.08) 来自 MINCO 边界条件，
-                 触地前 0.25 s 切地面档）→ 触地后 AUTO.EXTERNAL1 → 短距离直行
+                 触地前 1.0 s 切地面档（= mux mode_travel_s））→ 触地后 AUTO.EXTERNAL1 → 短距离直行
 
 ⚠️ 过渡段的顺序不能换（每一步都对应一个已实测的约束）
 ------------------------------------------------------
@@ -37,6 +37,8 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
+import subprocess
 import sys
 import time
 
@@ -51,6 +53,7 @@ import ground_follow as GF                                  # noqa: E402
 import px4_track                                            # noqa: E402
 import run as RUN                                           # noqa: E402
 from drive_controller import McBackend, MavBackend, GD_MAX_SPEED   # noqa: E402
+import drive_controller as GZ                                      # noqa: E402
 from px4_track import (M_MAIN_AUTO, M_MAIN_POSCTL,          # noqa: E402
                        M_SUB_TAKEOFF, ensure_mode)
 from trajectory import Trajectory                           # noqa: E402
@@ -82,6 +85,43 @@ def pivot_to(mav: MavBackend, psi_target: float, timeout: float = 12.0) -> bool:
     mav.pump(0.4)
     say(f"  ⚠️ 航向对准超时（{math.degrees(float(mav.psi)):+.1f}°）")
     return False
+
+
+PROP_TOPIC = "/airground_0/command/prop_speed"
+
+
+def read_prop_omega(timeout: float = 6.0):
+    """读 Gazebo 侧螺旋桨指令（`gz.msgs.Actuators.velocity`，单位 rad/s）。
+
+    这是判断「mux 现在是空中档还是地面档」最直接的探针：
+    `AirGroundMux` 在地面档会把螺旋桨强制写 0，空中档才把推力换算成转速。
+    返回 None 表示读不到（gz 没起 / 分区不对）。
+    """
+    env = dict(os.environ, GZ_PARTITION=os.environ.get("GZ_PARTITION", "fold"))
+    try:
+        r = subprocess.run(["gz", "topic", "-e", "-t", PROP_TOPIC, "-n", "1"],
+                           capture_output=True, text=True, env=env,
+                           timeout=timeout)
+    except Exception:
+        return None
+    vals = [float(x) for x in re.findall(r"velocity:\s*([-\d.eE+]+)", r.stdout)]
+    return vals or None
+
+
+def wait_gear_engaged(max_s: float = 2.5):
+    """等档位啮合到地面档（判据：mux 已把螺旋桨归零）。
+
+    ⚠️ 必须等：mux 的 `<mode_travel_s>=1.0`，而轨迹侧切档时刻有抖动。
+       不等就可能「桨还在转」就开始驱动轮子 —— 实测桨会收到 ≈35% 油门
+       （354 rad/s），把 34° 构型的车往后推，看起来就是「轮子不转、车倒退」。
+    """
+    t0 = time.time()
+    while time.time() - t0 < max_s:
+        w = read_prop_omega()
+        if w is not None and max(abs(x) for x in w) < 1e-6:
+            return True, time.time() - t0
+        time.sleep(0.1)
+    return False, time.time() - t0
 
 
 def transition_to_flight(mav: MavBackend) -> bool:
@@ -169,11 +209,22 @@ def main() -> int:
                          "（实测 t=4.02 s 水平误差 0.368 m，擦着 0.7 m 的墙落下）。"
                          "正确做法是按任务序列用**绝对坐标**依次执行 ground→air→land，"
                          "那是 008 混合轨迹执行要做的事。")
-    ap.add_argument("--ground-speed", type=float, default=1.0)
-    ap.add_argument("--drive-after", type=float, default=4.0,
-                    help="触地后再行驶多少秒（0=不走）")
+    ap.add_argument("--ground-speed", type=float, default=2.0,
+                    help="地面段速度剖面缩放（SRP 规划的是 ground_speed=0.6 m/s，"
+                         "2.0 → 直线巡航 ~1.2 m/s）。⚠️ 2026-12-05：原默认 1.0，"
+                         "但跟踪器里还有一个写死的 0.45 封顶，实际只跑 0.43。"
+                         "两个封顶都已去掉，现由 v_allow(roll)=V_MAX×(1−|roll|) 限")
+    ap.add_argument("--drive-after", type=float, default=8.0,
+                    help="触地后再直线行驶多少秒（0=不走）。世界已扩到 "
+                         "x∈[-6,12]，落点 x=6.0 后还有 6 m 余量")
     ap.add_argument("--handover-speed", type=float, default=0.36,
                     help="触地交接速度 m/s，应与 MINCO 终端水平速度一致，避免落地减速")
+    ap.add_argument("--fold-alt", type=float, default=None,
+                    help="空中折展门限高度 m（默认取 config.touchdown.fold_alt_m）。"
+                         "⚠️ 不是越低越好：折展要 0.7 s、切档行程 1.0 s，"
+                         "两者相加 × 下降率 就是最小可行高度（≈0.65 m）")
+    ap.add_argument("--fold-ramp", type=float, default=None,
+                    help="折展梯形时长 s（默认取 config.touchdown.fold_ramp_s）")
     ap.add_argument("--align-yaw", action="store_true", default=True,
                     help="起飞前先在地面把车头转到降落计划的首帧航向")
     ap.add_argument("--no-align-yaw", dest="align_yaw", action="store_false")
@@ -293,17 +344,18 @@ def main() -> int:
         tracker.switch_offboard()
 
         # ══════════════ ④ 带速降落 ══════════════
-        say("\n══ ④ 飞向规划起点 → 折摆臂 34° → 带速降落 ══")
+        say("\n══ ④ 飞向规划起点 → 带速降落（**下降中**折展）══")
         tdc = dict(cfg.get("touchdown") or {})
+        fold_alt = (args.fold_alt if args.fold_alt is not None
+                    else float(tdc.get("fold_alt_m", 0.68)))
+        fold_ramp = (args.fold_ramp if args.fold_ramp is not None
+                     else float(tdc.get("fold_ramp_s", 0.7)))
 
-        # ★ 顺序很重要：**先折展，再对位**。
-        #   折到 34° 时桨倾斜 → 持续横向推力，会把飞机推走；
-        #   2026-12-05 实测（障碍世界、折展时用速度保持）：水平漂移 0.738 m，
-        #   于是降落轨迹被平移 0.65 m。现在 fold_arm 内部已改用位置保持，
-        #   但仍会有残余漂移，所以折完再 goto_abs 校正一次，最后才跟轨迹。
-        tracker.fold_arm(34.0,
-                         ramp_s=float(tdc.get("fold_ramp_s", 0.7)),
-                         hold_s=float(tdc.get("fold_hold_s", 3.5)))
+        # ★ 摆臂**不再在最高点悬停时折**（那样会在 34° 倾斜推力下白烧 17%）。
+        #   现在保持 0°（桨朝上 = 推力 100%）飞到位，只在**下降到 fold_alt
+        #   以下**时才在空中折展 —— 见 `track(fold_deg=...)`，它是在轨迹
+        #   循环里**非阻塞**地插 187，不会把轨迹时钟停住。
+        #   悬停自检仍保留（现在是在 0° 无扰构型下检，意义更纯）。
         hov = tracker.hover_check(float(cfg["track"]["pre_hover_s"]),
                                   float(cfg["track"]["pre_hover_tol_m"]))
         if not hov["ok"]:
@@ -345,36 +397,86 @@ def main() -> int:
             alt_mode="absolute",
             alt_origin=float(align.origin_enu[2]),
             switch_lead_s=float(tdc.get("switch_lead_s", 0.25)),
+            gear_travel_s=float(tdc.get("gear_travel_s", 1.0)),
+            land_vz_max_mps=float(tdc.get("land_vz_max_mps", 0.10)),
+            land_guard_h_m=float(tdc.get("land_guard_h_m", 0.30)),
+            fold_deg=float(tdc.get("fold_deg", 34.0)),
+            fold_alt_m=fold_alt,
+            fold_ramp_s=fold_ramp,
+            fold_acc_s=float(tdc.get("fold_acc_s", 0.25)),
             ground_alt=float(tdc.get("px4_ground_alt_m", 0.073)),
             hold_s=float(tdc.get("hold_s", 10.0)))
         res = getattr(tracker, "touchdown_result", {}) or {}
         td = res.get("touchdown") or {}
         say(f"  触地：水平 {td.get('h', float('nan')):.3f} m/s，"
-            f"法向 {td.get('vz', float('nan')):.3f} m/s")
+            f"法向指令 {td.get('vz', float('nan')):.3f} / "
+            f"实测 {td.get('vz_act', float('nan')):.3f} m/s"
+            f"（EKF d={td.get('ekf_d', float('nan')):.3f}）")
 
-        # ---- 触地后继续行驶（验证交接，且不能停一下）----
+        # ---- 触地后继续直线行驶（验证交接 + 演示）----
+        drive_dist = float("nan")
+        drive_speed = float("nan")
         if args.drive_after > 0:
             say(f"\n  触地后继续直行 {args.drive_after:.1f} s @ {hs:.2f} m/s")
-            mav.mc_aux2 = 1.0        # 不再 pump 等：摇杆已经在流，一拍就生效
+            # ⚠️ 必须等档位真正啮合到地面档再驱动轮子。
+            #    `AirGroundMux` 按档位角把 PX4 的 control[0..3] 路由到
+            #    「螺旋桨」或「轮子」：档位还是 45°（空中档）时，模块输出的
+            #    轮速指令会被当成推力喂给桨。2026-12-05 实测：`switch_lead_s`
+            #    只有 0.25 s（而 mux 的 mode_travel_s=1.0），触地时只走了 25%
+            #    → 桨收到 354 rad/s（≈35% 油门）、轮子一动不动、车被往后推。
+            #    这正是用户看到的「轮子没转、螺旋桨转、车倒退」。
+            ok, waited = wait_gear_engaged()
+            say(f"  档位啮合：{'✓' if ok else '⚠️ 超时'}（等 {waited:.2f} s，"
+                f"桨指令 {read_prop_omega()}）")
             mc = McBackend(mav)
+            n0d, e0d, psi0d = mav.pose()
+            # ★ 同时取 Gazebo 真值。EKF 虽然已修好（gyro 噪声 0.025 → at_rest 恒 False），
+            #   但那是“不再冻结/跳变”，不代表位置尺度没偏 —— 两个都打出来才能定案。
+            pt0 = GZ.gz_pose_enu(args.world)
             t0 = time.time()
             while time.time() - t0 < args.drive_after:
+                # ⚠️ 必须每拍调 poll()：`McBackend.send()` 只是设置
+                #    mc_fwd / mc_steer 两个字段，真正把 MANUAL_CONTROL 和心跳
+                #    发出去的是 `MavBackend.poll()`。
+                #    2026-12-05 实测：漏了它 → 8 s 内一条摇杆指令都没发出去，
+                #    位移 0.02 m、均速 0.00 m/s（原地不动）。
+                mav.poll()
                 mc.send(hs, 0.0)
                 time.sleep(0.05)
             mc.send(0.0, 0.0)
             mav.pump(0.6)
+            n1d, e1d, _ = mav.pose()
+            pt1 = GZ.gz_pose_enu(args.world)
+            dn, de = float(n1d) - float(n0d), float(e1d) - float(e0d)
+            drive_dist = math.hypot(dn, de)
+            along = dn * math.cos(float(psi0d)) + de * math.sin(float(psi0d))
+            dt = time.time() - t0
+            drive_speed = along / max(dt, 1e-6)
+            say(f"  直行结果：位移 {drive_dist:.2f} m，沿航向进度 {along:+.2f} m，"
+                f"均速 {drive_speed:.2f} m/s（指令 {hs:.2f}），用时 {dt:.1f} s")
+            if pt0 and pt1:
+                # 真值：ENU 的 y 就是 NED 的 n（北），x 就是 e（东）
+                tn = (pt1[1] - pt0[1])
+                te = (pt1[0] - pt0[0])
+                t_along = tn * math.cos(float(psi0d)) + te * math.sin(float(psi0d))
+                say(f"  └ 真值对照：位移 {math.hypot(tn, te):.2f} m，"
+                    f"沿航向 {t_along:+.2f} m，均速 {t_along / max(dt, 1e-6):.2f} m/s")
+            else:
+                say("  └ 真值对照：⚠️ 读不到 Gazebo 真值")
 
         say("\n══ 全链路完成 ══")
-        fr = getattr(tracker, "fold_result", None) or {}
         say(f"  ① 地面段  {'（已跳过）' if args.skip_ground else ('✅ 5/5' if g['all_ok'] else '⚠️')}")
-        say(f"  ①b 折展    水平漂移 {fr.get('xy_drift', float('nan')):.3f} m，"
-            f"高度 {fr.get('alt_rise', float('nan')):+.2f} m")
+        say(f"  ①b 折展     {res.get('fold_deg', 0.0):.0f}° @ 空中 "
+            f"fold_alt={fold_alt:.2f} m / ramp {fold_ramp:.2f} s"
+            f"（{'✅ 完成' if res.get('fold_done') else '⚠️ 未完成'}）")
         say(f"  ② 构型过渡 ✅")
         say(f"  ③ 起飞     {alt_takeoff:.2f} m")
         say(f"  ④ 触地     水平 {td.get('h', float('nan')):.3f} / "
-            f"法向 {td.get('vz', float('nan')):.3f} m/s")
-        say(f"  ④b 落点     规划 ENU=({p_goal[0]:+.2f},{p_goal[1]:+.2f})，"
-            f"接管点偏差见上方 goto_abs 行")
+            f"法向指令 {td.get('vz', float('nan')):.3f} / "
+            f"实测 {td.get('vz_act', float('nan')):.3f} m/s")
+        say(f"  ④b 直行     {drive_dist:.2f} m / {args.drive_after:.1f} s"
+            f"（均速 {drive_speed:.2f} m/s）")
+        say(f"  ④c 落点     规划 ENU=({p_goal[0]:+.2f},{p_goal[1]:+.2f})")
         return 0
 
     finally:

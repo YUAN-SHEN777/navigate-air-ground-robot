@@ -95,42 +95,42 @@
     </spherical_coordinates>
 
     <!-- ===== 从 SRP 的 hybrid_navigation_test.sdf 原样搬过来 =====
-         2026-12-05：此前执行侧世界只有一块地面，规划侧却有 4 条障碍
-         ⇒ 「避障」从未在执行侧被验证过；地面那个 L 形绕行（3.10 m vs 直线
-         2.20 m）也是因为它绕的方块在执行世界里根本不存在。
-         新世界单独一份，不改 airground.sdf，避免影响 002/003/005 的标定。 -->
+         2026-12-05：执行侧世界此前只有地面，规划侧却有 4 条障碍 ⇒ 避障从未
+         在执行侧验证过。同日又把边界从 x∈[-3,7]/y∈[-4.5,4.5] 扩到
+         x∈[-6,12]/y∈[-6,6]，给触地后的直线行驶留空间（原边界 x=7，
+         落点 x=6.0 + 4 s×0.36 m/s 就会撞 boundary_east）。 -->
     <model name="boundary_west">
-      <static>true</static><pose>-3 0 1.7 0 0 0</pose>
+      <static>true</static><pose>-6 0 1.7 0 0 0</pose>
       <link name="link">
-        <collision name="collision"><geometry><box><size>0.2 9.2 3.4</size></box></geometry></collision>
-        <visual name="visual"><geometry><box><size>0.2 9.2 3.4</size></box></geometry>
+        <collision name="collision"><geometry><box><size>0.2 12.2 3.4</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>0.2 12.2 3.4</size></box></geometry>
           <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
     <model name="boundary_east">
-      <static>true</static><pose>7 0 1.7 0 0 0</pose>
+      <static>true</static><pose>12 0 1.7 0 0 0</pose>
       <link name="link">
-        <collision name="collision"><geometry><box><size>0.2 9.2 3.4</size></box></geometry></collision>
-        <visual name="visual"><geometry><box><size>0.2 9.2 3.4</size></box></geometry>
+        <collision name="collision"><geometry><box><size>0.2 12.2 3.4</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>0.2 12.2 3.4</size></box></geometry>
           <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
     <model name="boundary_north">
-      <static>true</static><pose>2 4.5 1.7 0 0 0</pose>
+      <static>true</static><pose>3 6 1.7 0 0 0</pose>
       <link name="link">
-        <collision name="collision"><geometry><box><size>10.2 0.2 3.4</size></box></geometry></collision>
-        <visual name="visual"><geometry><box><size>10.2 0.2 3.4</size></box></geometry>
+        <collision name="collision"><geometry><box><size>18.2 0.2 3.4</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>18.2 0.2 3.4</size></box></geometry>
           <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
     <model name="boundary_south">
-      <static>true</static><pose>2 -4.5 1.7 0 0 0</pose>
+      <static>true</static><pose>3 -6 1.7 0 0 0</pose>
       <link name="link">
-        <collision name="collision"><geometry><box><size>10.2 0.2 3.4</size></box></geometry></collision>
-        <visual name="visual"><geometry><box><size>10.2 0.2 3.4</size></box></geometry>
+        <collision name="collision"><geometry><box><size>18.2 0.2 3.4</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>18.2 0.2 3.4</size></box></geometry>
           <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>

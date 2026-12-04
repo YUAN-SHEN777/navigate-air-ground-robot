@@ -71,6 +71,43 @@ def wrap_pi(a: float) -> float:
     return a
 
 
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def fold_profile(t: float, total_deg: float, T: float,
+                 acc_ratio: float = 0.25, shape: str = "trap") -> float:
+    """摆臂目标角随时间的曲线（照抄 `001-touchdown/fold_touchdown_test.py`）。
+
+    shape="trap" — 梯形速度：加速 → 匀速巡航 → 减速（慢-快-慢）
+        真舵机带位置环、有过流/限速时就是这种响应：误差大→满速，
+        快到位→回退，中间段恒速。比线性斜坡真实得多。
+
+    ⚠️ 为什么不直接用阶跃：`model.sdf` 的 JointPositionController 是纯位置
+       PID、没有速率参数，阶跃 0→34° 实测只要 **289 ms（峰值 177 °/s）**，
+       而真机 1:5 涡杆只有 ~86 °/s。斜坡是爲了让仿真与真机同量级。
+    """
+    if shape == "step" or T <= 0:
+        return float(total_deg)
+    if shape == "ramp":
+        return min(total_deg, total_deg * t / max(T, 1e-6))
+    ta = max(1e-6, acc_ratio * T)
+    if 2.0 * ta >= T:              # 参数不合理时退化成三角形
+        ta = T / 2.0
+    vpk = total_deg / (T - ta)
+    a = vpk / ta
+    if t <= 0.0:
+        return 0.0
+    if t >= T:
+        return float(total_deg)
+    if t < ta:
+        return 0.5 * a * t * t
+    if t < T - ta:
+        return 0.5 * a * ta * ta + vpk * (t - ta)
+    tau = T - t
+    return total_deg - 0.5 * a * tau * tau
+
+
 def ensure_mode(mav, main: int, sub: int, tag: str, tries: int = 6) -> bool:
     """切模式并**读回确认**——DO_SET_MODE 可能被静默拒绝
 
@@ -320,6 +357,14 @@ class Px4Tracker:
               abort_persist_s: float, max_duration_s: float | None = None,
               alt_mode: str = "hold_end", alt_origin: float | None = None,
               switch_lead_s: float | None = None,
+              gear_travel_s: float | None = None,
+              gear_alt_max_m: float = 0.60,
+              land_vz_max_mps: float = 0.10,
+              land_guard_h_m: float = 0.30,
+              fold_deg: float | None = None,
+              fold_alt_m: float = 1.20,
+              fold_ramp_s: float = 0.70,
+              fold_acc_s: float = 0.25,
               ground_alt: float = 0.03, touchdown_below_m: float = 0.04,
               hold_s: float = 10.0):
         """按行时间戳把指令流发出去，同时记录"指令 vs 实际"。
@@ -343,10 +388,28 @@ class Px4Tracker:
                                **SRP 直接规划到地面的带速触地轨迹必须用它**）
              "relative"        原行为（整体平移到接管点）
 
-        switch_lead_s —— 非 None 时启用"带速触地收尾"：轨迹末端 `switch_lead_s`
-        前发 `187 param7=2` 把模式舵机切到地面档，触地（alt < ground_alt+
-        touchdown_below_m）后切 `AUTO.EXTERNAL1` 交给地面驱动模块。这样一条
-        MINCO 轨迹就能从悬停一路飞完到触地，不需要在轨迹层面拼接。
+        switch_lead_s —— 非 None 时启用"带速触地收尾"（**旧的时间触发**）：
+        轨迹末端 `switch_lead_s` 前发 `187 param7=2` 把模式舵机切到地面档。
+
+        gear_travel_s —— **推荐用这个**（与 004 / 001 一致）：按【高度】触发切档
+            gear_h = min(gear_alt_max_m, ground_alt + gear_travel_s × vd_实测)
+        即"让舵机行程正好在断桨高度结束"。给了它时 `switch_lead_s` 被忽略。
+        ⚠️ 为什么不用时间触发：轨迹末端高度不可靠（实测出现过
+           "轨迹跑完仍未触地"），按剩余时间切会在**半空中**就把桨切掉 = 自由落体；
+           按高度触发则天然鲁棒 —— 无论轨迹停在哪，门限都是相对地面算的。
+
+        触地（alt < ground_alt + touchdown_below_m）后切 `AUTO.EXTERNAL1` 交给
+        地面驱动模块。这样一条 MINCO 轨迹就能从悬停一路飞完到触地，
+        不需要在轨迹层面拼接。
+
+        fold_deg —— 非 None 时启用【边降边折】（与 004 `descend_fold_gear()` 一致）：
+            下降到 alt ≤ fold_alt_m 时开始，`fold_ramp_s` 秒梯形曲线把摆臂
+            （`187 param7=1`）折到 fold_deg。
+        ⚠️ **非阻塞**：只在每帧插一条 187，轨迹设定值照常 50 Hz 下发。
+           不能用 `fold_arm()` —— 那是阻塞的（内部自己发位置保持设定值
+           并 pump hold_s 秒），会把轨迹时钟停住，恢复后位置指令跳变一大截。
+        ⚠️ 必须在 34° 构型已经建立**之后**再判触地：34° 时轮子比桨位低 4.3 cm，
+           `px4_ground_alt_m` 就是按这个构型标的。
         """
         mav = self.mav
         origin_stream = np.asarray(rows[0]["p_ned"], dtype=float)
@@ -379,14 +442,36 @@ class Px4Tracker:
             print("  垂直对齐：relative（整体平移到接管点，⚠️ 会抬高轨迹）")
 
         T_total = float(rows[-1]["t"])
-        t_switch = (T_total - switch_lead_s) if switch_lead_s is not None else None
-        if t_switch is not None:
+        td_mode = (gear_travel_s is not None) or (switch_lead_s is not None)
+        # 只有【没给 gear_travel_s】时才退回时间触发
+        t_switch = ((T_total - switch_lead_s)
+                    if (switch_lead_s is not None and gear_travel_s is None)
+                    else None)
+        if gear_travel_s is not None:
+            print(f"  带速触地收尾：档位按【高度】触发 —— gear_h = "
+                  f"min({gear_alt_max_m:.2f}, {ground_alt:.3f} + "
+                  f"{gear_travel_s:.2f}×vd_实测)；触地判定 alt < "
+                  f"{ground_alt + touchdown_below_m:.3f} m")
+        elif t_switch is not None:
             print(f"  带速触地收尾：{t_switch:.2f} s 切地面档（触地前 "
                   f"{switch_lead_s} s）；触地判定 alt < "
                   f"{ground_alt + touchdown_below_m:.3f} m")
         switched = False
         touched = False
         v_touch = None
+        # 档位高度门限用的状态：下降率取 0.4 s 窗口的位置差分（与 004 一致）
+        alt_hist: list[tuple[float, float]] = []
+        vd_filt = 0.10
+        gear_h = float("nan")
+        # 非阻塞折展状态（边降边折）
+        fold_sent = False
+        fold_done = (fold_deg is None)
+        fold_t0 = 0.0
+        fold_last_deg = 0.0
+        gear_wait_warned = False
+        if fold_deg is not None:
+            print(f"  折展：按【高度】在空中展开 —— alt ≤ {fold_alt_m:.2f} m 开始，"
+                  f"{fold_ramp_s:.2f} s 梯形 → {fold_deg:.0f}°（边降边折，不悬停）")
 
         period = 1.0 / rate_hz
         t_start = time.time()
@@ -404,19 +489,84 @@ class Px4Tracker:
                 time.sleep(0.004)
             t_send = time.time() - t_start
 
-            if t_switch is not None and not switched and t_send >= t_switch:
+            # ── 非阻塞折展：边下降边折（与 004 的 descend_fold_gear 一致）──
+            # ⚠️ 用墙钟 `time.time()` 而不是轨迹时间：轨迹帧可能被 max_duration
+            #    截断或节拍叠加，用墙钟才能保证梯形斜坡的物理时长是准的。
+            if fold_deg is not None and not fold_done:
+                alt_f = self.altitude()
+                if (not fold_sent) and alt_f <= fold_alt_m:
+                    fold_sent = True
+                    fold_t0 = time.time()
+                    print(f"    t={t_send:5.2f}s  ✔ 折展开始 alt={alt_f:.3f} ≤ "
+                          f"{fold_alt_m:.2f} m → {fold_deg:.0f}°"
+                          f"（{fold_ramp_s:.2f} s 梯形）", flush=True)
+                if fold_sent:
+                    fold_last_deg = fold_profile(time.time() - fold_t0, fold_deg,
+                                                 fold_ramp_s, fold_acc_s, "trap")
+                    mav.cmd(187, fold_last_deg / 26.0 - 1.0, 0, 0, 0, 0, 0, 1.0)
+                    if fold_last_deg >= fold_deg - 1e-9:
+                        fold_done = True
+                        print(f"    t={t_send:5.2f}s  ✔ 折展完成 "
+                              f"{fold_deg:.0f}°（alt={self.altitude():.2f} m）",
+                              flush=True)
+
+            if td_mode and not switched:
                 # ⚠️ 触地前**只切模式舵机档位**，绝不能同时切 EXTERNAL1：
                 #    实测一旦切走 Offboard 就失去位置控制，高度卡住不降
-                mav.cmd(187, 1.0, 0, 0, 0, 0, 0, 2)                 # 模式舵机 → 地面
-                switched = True
-                print(f"    t={t_send:5.2f}s  ✔ 已切地面档 187→param7=2"
-                      f"（alt={self.altitude():.2f}，仍保持 Offboard）", flush=True)
+                alt_now = self.altitude()
+                alt_hist.append((t_send, alt_now))
+                while len(alt_hist) > 2 and t_send - alt_hist[0][0] > 0.40:
+                    alt_hist.pop(0)
+                if (len(alt_hist) >= 3
+                        and (alt_hist[-1][0] - alt_hist[0][0]) > 0.15):
+                    (t0h, a0h), (t1h, a1h) = alt_hist[0], alt_hist[-1]
+                    vd_filt = clamp((a0h - a1h) / (t1h - t0h), 0.02, 0.60)
+
+                if gear_travel_s is not None:
+                    gear_h = min(gear_alt_max_m,
+                                 ground_alt + gear_travel_s * vd_filt)
+                    fire = alt_now <= gear_h
+                    why = (f"alt={alt_now:.3f} ≤ gear_h={gear_h:.3f}"
+                           f"，vd={vd_filt:.2f} m/s")
+                else:
+                    fire = t_send >= t_switch
+                    why = f"时间 {t_send:.2f}s"
+
+                if fire and not fold_sent:
+                    # ⚠️ 真正的硬约束只是「**轮子接地时**摆臂已经是 34°」，
+                    #    并不要求「折完才能发切档」。所以只在【折展还没开始】
+                    #    时才推迟，两者一旦都启动就让它们**并发**跑：
+                    #        折展 0.7 s  ┐
+                    #        切档 1.0 s  ┴→ 都在触地前完成，桨也不会滞留
+                    #    2026-12-05 实测（0.45 m，过严门控 = 等折完才切档）：
+                    #    啮合硬是拖到触地后 0.77 s，桨白转 0.77 s。
+                    if not gear_wait_warned:
+                        gear_wait_warned = True
+                        print(f"    ⏳ 到切档门限 gear_h={gear_h:.3f} 但折展尚未开始，"
+                              f"推迟到折展启动后再切", flush=True)
+                    fire = False
+
+                if fire:
+                    mav.cmd(187, 1.0, 0, 0, 0, 0, 0, 2)             # 模式舵机 → 地面
+                    switched = True
+                    print(f"    t={t_send:5.2f}s  ✔ 已切地面档 187→param7=2"
+                          f"（{why}，仍保持 Offboard）", flush=True)
 
             cmd_p = self.p0_ned + (np.asarray(row["p_ned"], dtype=float) - origin_stream)
             if z_pick is not None:
                 cmd_p[2] = z_pick(row)
             v = np.asarray(row["v_ned"], dtype=float)
             a = np.asarray(row["a_ned"], dtype=float)
+            # ★ 末段下降速度硬限幅（安全函）
+            # 2026-12-05 实测（fold_alt=0.65）：折展后车比轨迹高，PX4 在最后
+            # 0.3 m 里俯冲追高度 —— 触地时**实测**法向速度 −0.434 m/s
+            # （指令 −0.215），判据是 ≤0.08，超出 5 倍。
+            # 这里直接给垂直速度封顶：不管轨迹要求多少，贴地前一律 ≤ land_vz_max。
+            # ⚠️ NED 的 vz **正值 = 下降**，所以限的是 `v[2]` 的上限。
+            if land_vz_max_mps > 0 and self.altitude() < land_guard_h_m:
+                if float(v[2]) > land_vz_max_mps:
+                    v = v.copy()
+                    v[2] = land_vz_max_mps
             yaw_cmd = wrap_pi(float(row["yaw_ned"]) + self.yaw_offset)
             self.send_pos_vel_acc(cmd_p, v, a, yaw_cmd)
             mav.poll()
@@ -443,16 +593,26 @@ class Px4Tracker:
                       f"高度 {self.altitude():.2f} m", flush=True)
 
             # 触地检测（只在启用带速触地收尾时）
-            if t_switch is not None and not touched:
+            if td_mode and not touched:
                 alt_now = self.altitude()
                 if alt_now <= ground_alt + touchdown_below_m:
                     touched = True
                     # 用指令速度而非实测速度：触地瞬间实测会被接触力污染
+                    # ★ 2026-12-05：同时也把**实测**垂直速度算出来（最近 ~5 帧
+                    #   act[2] 差分），否则分不清“指令就大”还是“跟着指令跑偏”。
+                    vz_act = float("nan")
+                    if len(self.log) >= 5:
+                        prev = self.log[-5]
+                        dtl = t_send - float(prev["t"])
+                        if dtl > 1e-3:
+                            vz_act = (float(act_p[2]) - float(prev["act"][2])) / dtl
                     v_touch = {"h": float(np.linalg.norm(v[:2])),
-                               "vz": -float(v[2]), "alt": alt_now, "t": t_send}
+                               "vz": -float(v[2]), "alt": alt_now, "t": t_send,
+                               "vz_act": -vz_act, "ekf_d": float(mav.d)}
                     print(f"    t={t_send:5.2f}s  ✔ 触地（alt={alt_now:.3f}）"
                           f"  水平={v_touch['h']:.3f} m/s  "
-                          f"法向={v_touch['vz']:+.3f} m/s", flush=True)
+                          f"法向指令={v_touch['vz']:+.3f} "
+                          f"实测={v_touch['vz_act']:+.3f} m/s", flush=True)
                     mav.cmd(CMD_SET_MODE, 1.0, float(M_MAIN_AUTO),
                             float(M_SUB_EXTERNAL1))
                     print("      已切 AUTO.EXTERNAL1（地面驱动接管）", flush=True)
@@ -461,7 +621,7 @@ class Px4Tracker:
             # 安全：持续超差则中止。⚠️ 接近地面时不判 —— 带速触地的末段
             # 位置误差本来就会被地面接触放大，那时中止只会打断正常落地。
             eh = float(np.linalg.norm((act_p - cmd_p)[:2]))
-            if eh > err_abort_m and (t_switch is None or self.altitude() > 0.30):
+            if eh > err_abort_m and (not td_mode or self.altitude() > 0.30):
                 bad_since = bad_since or time.time()
                 if time.time() - bad_since > abort_persist_s:
                     self.aborted = f"水平误差 {eh:.3f} m 超过 {err_abort_m} m 持续 " \
@@ -474,8 +634,22 @@ class Px4Tracker:
         # 轨迹跑完仍未触地（PX4 跟踪有滞后）：保持末端 setpoint 继续等。
         # ⚠️ 必须**保留末端速度**而不是归零 —— 实测若这里收成 0，
         #    落到地面那一刻水平速度就是 0.000 m/s（带速触地验收直接失败）。
-        if t_switch is not None and not touched and rows:
+        if td_mode and not touched and rows:
             print(f"  ⚠️ 轨迹跑完仍未触地，保持末端 setpoint 再等 {hold_s:.0f} s")
+            if not switched:
+                # 保底：高度门限一直没触发（轨迹停得太高）也不能让桨继续转
+                mav.cmd(187, 1.0, 0, 0, 0, 0, 0, 2)
+                switched = True
+                print(f"    ⚠️ 高度门限未触发（gear_h={gear_h:.3f}），"
+                      f"保底切地面档 187→param7=2（alt={self.altitude():.3f}）",
+                      flush=True)
+            if fold_deg is not None and not fold_done:
+                # 保底：轨迹在折展门限之上就结束了 → 直接把摆臂锁到目标角
+                mav.cmd(187, fold_deg / 26.0 - 1.0, 0, 0, 0, 0, 0, 1.0)
+                fold_done = True
+                fold_last_deg = fold_deg
+                print(f"    ⚠️ 轨迹跑完时折展未触发（alt={self.altitude():.3f}），"
+                      f"保底折到 {fold_deg:.0f}°", flush=True)
             last = rows[-1]
             last_p = np.asarray(last["p_ned"], dtype=float).copy()
             last_v = np.asarray(last["v_ned"], dtype=float)
@@ -501,7 +675,9 @@ class Px4Tracker:
                 time.sleep(0.02)
 
         self.touchdown_result = {"switched": switched, "touched": touched,
-                                 "touchdown": v_touch}
+                                 "touchdown": v_touch,
+                                 "fold_deg": fold_last_deg,
+                                 "fold_done": fold_done}
         return self.log
 
     # ---------------------------------------------------------- 带速触地

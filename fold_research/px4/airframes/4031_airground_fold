@@ -132,7 +132,7 @@ param set AT_SPD_I        0.10
 param set AT_SPD_IMAX     0.20
 param set AT_SPD_TAU      0.15
 param set AT_SPD_FB       1
-param set AT_MAX_SPEED    1.2      # 轮顶速 1.5 m/s，留 20% 给转向
+param set AT_MAX_SPEED    1.4      # 2026-12-05 提速：轮顶速 wheel_max_omega/gear*R = 2400/64*0.04 = 1.5 m/s，留 7% 余量。原为 1.2（只用到 80%）
 param set AT_MAX_OMEGA    2400.0   # 必须与 mux <wheel_max_omega> 相等
 param set AT_GEAR_RATIO   64.0
 param set AT_WHEEL_R      0.04

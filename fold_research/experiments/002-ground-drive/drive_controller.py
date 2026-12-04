@@ -149,14 +149,20 @@ def gz_env():
     return dict(os.environ, GZ_PARTITION=PARTITION)
 
 
-def gz_pose_enu():
+def gz_pose_enu(world: str | None = None):
     """Gazebo 真值位姿（ENU）：→ (x_east, y_north, z_up, yaw_enu) 或 None
 
     只在每段开始/结束时调用（起一个子进程约 80 ms），不进闭环。
+
+    `world` 为世界名（默认取环境变量 `GZ_WORLD`，再默认 `airground`）。
+    ⚠️ 2026-12-05 修：原来话题写死 `/world/airground/pose/info`，
+       在 `airground_obstacles` 下**静默返回 None** —— 所有依赖它的
+       "真值对比"都变成了空值，却没报错。
     """
+    world = world or os.environ.get("GZ_WORLD", "airground")
     try:
         out = subprocess.run(
-            ["gz", "topic", "-e", "-t", "/world/airground/pose/info", "-n", "1"],
+            ["gz", "topic", "-e", "-t", f"/world/{world}/pose/info", "-n", "1"],
             capture_output=True, text=True, timeout=15, env=gz_env()).stdout
     except Exception:
         return None
@@ -689,7 +695,7 @@ class DriveResult:
 # ⚠️ 2026-12-05 更正：GD_YAW_GAIN 默认值是 **1.5**，不是 0.15。
 #    0.15 是 GD_STICK_DZ（摇杆死区）的默认值 —— 两者读串过，导致
 #    把「转向能力」误算成 0.0675 rad/s（实际是 1.5×0.45 = 0.675）。
-GD_MAX_SPEED = 1.20      # GD_MAX_SPEED：fwd=1 时的底盘线速度 m/s
+GD_MAX_SPEED = 1.40      # GD_MAX_SPEED：fwd=1 时的底盘线速度 m/s　⚠️ 必须与 airframe 的 AT_MAX_SPEED 一致（2026-12-05 由 1.20 提到 1.40）
 # ⚠️ GD_YAW_GAIN 用 module.yaml 的**默认值 1.5**，不要运行时改大。
 #
 # 历史：曾以为「转向量只有应有的 6.6%，必须把增益抬到上限 5.0 才能穿透死区」，
@@ -772,6 +778,19 @@ class McBackend:
         self.mav._last_cmd = (v_cmd, yaw_cmd)
         self.mav.mc_fwd = clamp(v_cmd / GD_MAX_SPEED, -1.0, 1.0)
         self.mav.mc_steer = clamp(yaw_cmd / GD_YAW_GAIN, -1.0, 1.0)
+
+    def send_roll(self, v_cmd, roll):
+        """直接用【舵量】下发：`roll` 已由调用方按**实测 ω(roll) 曲线**反解。
+
+        ⚠️ 为什么需要这个：`send()` 里的 `yaw_cmd / GD_YAW_GAIN` 假设
+        `ω = AT_YAW_GAIN × roll = 1.5 × roll`，但底盘实测只有
+        `ω ≈ 0.55 × roll`（满舵 pivot 0.526 rad/s）—— 差 2.9 倍。
+        2026-12-05 实测：地面段因此只拿到 38% 的转向能力（期望 30 °/s，
+        实际 11 °/s）。需要精确控制偏航率时必须走这个入口。
+        """
+        self.mav._last_cmd = (v_cmd, roll)
+        self.mav.mc_fwd = clamp(v_cmd / GD_MAX_SPEED, -1.0, 1.0)
+        self.mav.mc_steer = clamp(roll, -1.0, 1.0)
 
 
 class DriveController:

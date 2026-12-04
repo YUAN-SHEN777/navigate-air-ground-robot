@@ -93,7 +93,8 @@ FRICTION_TABLE = [
     (1.00, 0.000, 0.526),
 ]
 OMEGA_MAX = 0.52          # rad/s。2026-12-05 实测 pivot 上限 0.526（30.2 °/s）
-GD_MAX_SPEED = 1.2
+GD_MAX_SPEED = 1.4        # 必须与 airframe 的 AT_MAX_SPEED 一致（2026-12-05 1.2→1.4）
+V_MAX_CMD = GD_MAX_SPEED  # 前进速度硬上限 = AT_MAX_SPEED（物理顶速 1.5，留 7%）
 GD_YAW_GAIN = 1.5
 
 # 判据
@@ -111,12 +112,34 @@ CRIT_VBACK_MPS = -0.03
 CRIT_DURATION_S = 25.0
 
 
+def roll_for_omega(omega: float) -> float:
+    """期望偏航率 rad/s → 需要的**舵量**（反查实测 ω(roll) 曲线，带符号）。
+
+    ⚠️ 2026-12-05 修正的 bug：旧代码把 `omega` 直接传给 `McBackend.send()`，
+       里面除的是 `GD_YAW_GAIN = 1.5`（模块名义增益 ω = AT_YAW_GAIN×roll），
+       但底盘**真实兑现**只有 ω ≈ 0.55×roll（满舵 pivot 0.526 rad/s）。
+       于是偏航指令被压小 **2.9 倍**：想要 30 °/s 只能拿到 11 °/s。
+       此处用 `FRICTION_TABLE` 的 ω 列直接反解，不再经过名义增益。
+    """
+    xs = [row[0] for row in FRICTION_TABLE]     # 舵量
+    ws = [row[2] for row in FRICTION_TABLE]     # 实测偏航率 rad/s
+    mag = float(np.interp(abs(omega), ws, xs))
+    return math.copysign(mag, omega)
+
+
 def v_allow(roll: float) -> float:
-    """摩擦前沿查表：给定舵量，允许的最大前进速度"""
-    r = abs(roll)
-    xs = [row[0] for row in FRICTION_TABLE]
-    vs = [row[1] for row in FRICTION_TABLE]
-    return float(np.interp(r, xs, vs))
+    """给定舵量下允许的前进速度。
+
+    ⚠️ 2026-12-05 修正：旧实现查 `FRICTION_TABLE` 的 v 列（0.45 / 0.418 / …），
+       但那一列是 **fwd=0.5（v_sp 仅 0.6 m/s）时测的“指令×打滑”**，
+       **不是能力边界** —— 结果地面段被死死压在 0.45 m/s（再加一个写死的
+       0.45 双重封顶），而平台实测能跑 1.45 m/s（`speed_sweep.py`），
+       只用了 30%。
+       现改用模块自身的转弯降速律（`AT_TURN_SLOW=1.0`）：
+           v_sp = AT_MAX_SPEED × fwd × (1 − |roll|)
+       即“转向时纵向让路”的比例恰好是 (1−|roll|)。
+    """
+    return V_MAX_CMD * (1.0 - min(abs(roll), 1.0))
 
 
 class Path:
@@ -290,7 +313,9 @@ def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
         #    默认关（--ff 0），只当诊断开关保留。
         omega = clamp((args.ff * path.omega_ff(s_ref)
                        + args.k_psi * err_psi), -OMEGA_MAX, OMEGA_MAX)
-        roll = omega / OMEGA_MAX
+        # ★ 用【实测 ω(roll) 曲线】反解舵量，不再走 omega/AT_YAW_GAIN
+        #   （旧写法导致转向能力只拿到 38%，详见 roll_for_omega() 注释）
+        roll = roll_for_omega(omega)
 
         # 速度：MINCO 剖面 ∩ 摩擦前沿 ∩ 终点收敛
         at_end = (s_ref + args.ld) >= path.total
@@ -302,13 +327,13 @@ def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
             #  （真值 0.289 m，不是 EKF 假读数）。
             v_cmd = min(0.20, max(0.06, 0.8 * dist_tgt))
         else:
-            v_cmd = min(v_ref, v_allow(roll), 0.45)
+            v_cmd = min(v_ref, v_allow(roll))
             # 起步下限（防 v_ref=0 死锁），且必须受摩擦前沿约束
             if path.total - s_ref > 0.25:
                 v_cmd = max(v_cmd, min(0.12, v_allow(roll)))
-        # 统一受摩擦前沿约束；终点段保留 0.06 m/s 的下限避免卡住
+        # 统一受能力约束；终点段保留 0.06 m/s 的下限避免卡住
         v_cmd = min(v_cmd, max(v_allow(roll), 0.06))
-        mc.send(v_cmd, omega)
+        mc.send_roll(v_cmd, roll)
 
         # 弧长推进：按**指令**速度走，但用「实际投影进度 + 0.30 m」封顶，
         # 既不因起动力慢而卡死，也不会在车跟不上时把参考点跑掉。
@@ -435,7 +460,10 @@ def main() -> int:
                     help="纯跟踪前瞻距离 m。⚠️ 这是**切弯的主导因素**，不是偏航率上限："
                          "拐角半径 R=v/ω≈0.16 m，Ld=0.30 相当于 2×R → 横向峰值 0.139 m；"
                          "Ld=0.18 降到 0.093 m（2026-12-05 实测）")
-    ap.add_argument("--k-psi", type=float, default=2.0, help="航向 P 增益 1/s")
+    ap.add_argument("--k-psi", type=float, default=1.2,
+                    help="航向 P 增益 1/s。⚠️ 2026-12-05：由 2.0 降到 1.2 —— "
+                         "偏航指令改走实测曲线反解后，同样 err_psi 得到的舵量"
+                         "放大了 ~2.15 倍，不降增益会变成开关控制（频繁撞满舵）")
     ap.add_argument("--ff", type=float, default=0.0,
                     help="MINCO 曲率偏航率前馈系数（0=关；1=全量）。"
                          "⚠️ 实测开着更差，只作诊断开关")

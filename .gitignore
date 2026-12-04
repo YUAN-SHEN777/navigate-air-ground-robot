@@ -27,6 +27,9 @@ robot_tune*_world.sdf
 *.ulg
 *.mavlink
 *.bin.log
+# 007 每次跑的 plan/日志/图（单个 run 可有几 MB，不入库）
+fold_research/experiments/*/results/
+fold_research/experiments/*/results*/
 
 # ── 固件产物（.px4 / .elf / .hex 体积大，按需发布为 Release）
 *.px4
