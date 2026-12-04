@@ -1,0 +1,35 @@
+{
+  "rows": [
+    {
+      "dpsi_deg": 17.53748058086988,
+      "rate_dps": 3.1203083486864593,
+      "dt_s": 5.620431900024414,
+      "disp_m": 0.04142285840811196,
+      "psi0_deg": 96.09184139502337,
+      "arm_deg": 0.0
+    },
+    {
+      "dpsi_deg": 167.71294229686512,
+      "rate_dps": 29.84835698788971,
+      "dt_s": 5.618833303451538,
+      "disp_m": 0.024336884407888608,
+      "psi0_deg": 113.38094897691491,
+      "arm_deg": 34.0
+    }
+  ],
+  "verdict": [
+    "判据① |Δψ_B|/|Δψ_A| = 9.57（要求 ≥ 3）  ✅",
+    "判据② 两段位移 max = 0.041 m（要求 < 0.30）  ✅",
+    "判据③ B 偏航率 +29.8 °/s 落在 20~40  ✅"
+  ],
+  "args": {
+    "arms": "0,34",
+    "no_launch": false,
+    "port": 18570,
+    "local": 14621,
+    "secs": 5.0,
+    "steer": 1.0,
+    "out": "/home/yuan/robot air-ground/robot_urdf (4)/fold_research/experiments/007-srp-bridge/arm_steer_ab.json"
+  },
+  "_说明": "摆臂角 A/B（2026-12-05）。其它条件固定：GD_YAW_GAIN=1.5、GD_TURN_SLOW=1.0、GD_MAX_SPEED=1.2，满舵 5.6 s，AUTO.EXTERNAL1。结论：0° 3.12 °/s、34° 29.85 °/s（9.57 倍）→ 007 链路漏发 187 param7=1 是地面转向慢的真因"
+}

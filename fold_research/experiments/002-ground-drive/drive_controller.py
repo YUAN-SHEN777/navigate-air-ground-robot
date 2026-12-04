@@ -218,6 +218,8 @@ class MavBackend:
         #    |aux| < 0.2 直接 return，模式永远进不了 ground，
         #    于是 driveWheels() 的门控把轮子锁死（实测纹丝不动）。
         self.mc_aux2 = 0.0
+        # 转向摇杆 [-1,1] → MAVLink y(roll) → 模块 w_cmd = GD_YAW_GAIN × roll
+        self.mc_steer = 0.0
 
     # ---------------- 底层 ----------------
     def send_msg(self, m):
@@ -236,6 +238,12 @@ class MavBackend:
     def set_msg_interval(self, msg_id, hz):
         """CMDL 511：把某条消息流调到 hz（0 = 恢复默认）"""
         self.cmd(511, msg_id, int(1e6 / hz) if hz > 0 else -1)
+
+    def set_param(self, name: str, value: float):
+        """PARAM_SET（FLOAT）。用于运行时改 ground_drive 模块的参数。"""
+        self.send_msg(mav_common.MAVLink_param_set_message(
+            1, 1, name.encode()[:16], float(value),
+            mav_common.MAV_PARAM_TYPE_REAL32))
 
     def drain(self):
         while True:
@@ -280,7 +288,16 @@ class MavBackend:
             ext = (1 << 3) if self.mc_aux2 else 0
             aux2 = int(clamp(self.mc_aux2, -1.0, 1.0) * 1000)
             self.send_msg(mav_common.MAVLink_manual_control_message(
-                1, int(clamp(self.mc_fwd, -1.0, 1.0) * 1000), 0, 500, 0, 0,
+                1,
+                # x = pitch（先补死区再乘构型符号，见 MC_FWD_SIGN）
+                int(clamp(MC_FWD_SIGN * dz_compensate(self.mc_fwd),
+                          -1.0, 1.0) * 1000),
+                # y = roll（转向）；小信号不补死区就会被模块直接归零
+                # ✅ 不取反：实测 w=+0.675 时 psi 减小（逆时针），而
+                #    DriveController 约定 w>0 = 顺时针（psi 增大）——一致。
+                #    2026-12-05 A/B 在摆臂 0° 与 34° 下都复现了这个符号。
+                int(clamp(dz_compensate(self.mc_steer), -1.0, 1.0) * 1000),
+                500, 0, 0,
                 0, ext, 0, 0, 0, aux2, 0, 0, 0, 0))
         self.drain()
 
@@ -666,6 +683,95 @@ class DriveResult:
         return (f"DriveResult(arrived={self.arrived}, t={self.t:.2f}s, "
                 f"err_ekf={self.err_ekf:.3f}m, err_gz={self.err_gz}m, "
                 f"yaw_err={self.yaw_err_deg:+.1f}°)")
+
+
+# 模块侧换算常数（px4_changes/ground_drive/module.yaml 的默认值）
+# ⚠️ 2026-12-05 更正：GD_YAW_GAIN 默认值是 **1.5**，不是 0.15。
+#    0.15 是 GD_STICK_DZ（摇杆死区）的默认值 —— 两者读串过，导致
+#    把「转向能力」误算成 0.0675 rad/s（实际是 1.5×0.45 = 0.675）。
+GD_MAX_SPEED = 1.20      # GD_MAX_SPEED：fwd=1 时的底盘线速度 m/s
+# ⚠️ GD_YAW_GAIN 用 module.yaml 的**默认值 1.5**，不要运行时改大。
+#
+# 历史：曾以为「转向量只有应有的 6.6%，必须把增益抬到上限 5.0 才能穿透死区」，
+# 并在 009 地面段通过 PARAM_SET 设成 5.0。**这个判断是错的**，两处证据：
+#   ① ground_drive.cpp 文件头（已知限制）明确列出「GD_YAW_GAIN 1.5→5.0」
+#     属于**实测无效的手段**（成功率仍在 17~40% 徘徊）；
+#   ② 2026-12-05 A/B 实测（arm_steer_ab.py，增益保持 1.5）：
+#        摆臂 0°  → +3.12 °/s
+#        摆臂 34° → +29.85 °/s（9.57 倍）
+#      真正的变量是**摆臂角**（W/L 0.79 → 0.82 的几何跃变），不是增益。
+# 所以这里恢复 1.5，与模块默认值一致；`McBackend.send()` 除以它即可
+# 把「期望偏航率 rad/s」换算成摇杆 [-1,1]。
+GD_YAW_GAIN = 1.5        # module.yaml 默认值（= 满舵 w_cmd 5.0 rad/s 的 1/1.5）
+
+# 纵向摇杆的构型符号：`mc_fwd > 0` 要变成哪个方向的 pitch。
+#
+# 历史：2026-12-04 在**摆臂 0°**（桨位）下实测 `mc_fwd=+0.5` → 沿航向 −6.26 m
+# （倒退），于是硬编码了一个取反。那个取反是**0° 构型专属**的：
+# 0° 时轮轴近乎竖直，轮盘平贴地面，四轮的滚动方向与 mux 的
+# `<wheel_signs>1 1 1 1</wheel_signs>` 约定不一致。
+#
+# 2026-12-05 把摆臂真正折到 34°（地面工作角）后复测：
+#   · 转向 29.3 °/s（vs 0° 的 4.76 °/s，6.2 倍）—— 转向符号不变
+#   · 但**直行方向反了**：航向 175.5°，实际位移却 +n（沿航向投影 −18.74 m）
+#   ⇒ 34° 下轮轴方向正常，`mc_fwd` 正就应该前进，不能再取反。
+#
+# 所以把它提成常量：34° 构型用 +1；若将来回到 0° 构型实验，改回 −1。
+MC_FWD_SIGN = 1.0
+GD_STICK_DZ = 0.15       # GD_STICK_DZ：摇杆死区（|v|<=dz 归零，大于则重映射）
+
+
+def dz_compensate(v: float, dz: float = GD_STICK_DZ) -> float:
+    """逆掉 ground_drive 的摇杆死区重映射。
+
+    模块侧：
+        a = |v|;  if (a <= dz) out = 0;
+        else out = (a - dz) / (1 - dz)          ← [dz,1] 压到 [0,1]
+
+    所以直接发 0.5 实际只有 0.41（衰减 18%），发 0.1 直接变成 0（丢失）。
+    这里做逆映射：想让模块输出 v，就发 `dz + |v|·(1-dz)`。
+    """
+    if abs(v) < 1e-9:
+        return 0.0
+    a = dz + min(1.0, abs(v)) * (1.0 - dz)
+    return math.copysign(min(1.0, a), v)
+
+
+class McBackend:
+    """把已有的 `MavBackend` 包装成 `DriveController` 能用的**摇杆**后端。
+
+    为什么需要它：`AUTO.EXTERNAL1` 下 PX4 的 `ground_drive` 只读
+    `manual_control_setpoint`，**不接受** `SET_POSITION_TARGET_LOCAL_NED`
+    （那是 offboard 通道，`MavBackend.send()` 用的就是它）。
+
+    映射关系（与 ground_drive.cpp 对齐）：
+        fwd   = applyStickDeadzone(pitch) + applyStickDeadzone(throttle)
+              → v_cmd = GD_MAX_SPEED × fwd
+        w_cmd = GD_YAW_GAIN × applyStickDeadzone(roll)
+    所以：
+        mc_fwd   = v_cmd / GD_MAX_SPEED
+        mc_steer = yaw_cmd / GD_YAW_GAIN
+
+    注意 `poll()` 里两个通道都会过 `dz_compensate()`，否则小信号的转向
+    会被模块的死区直接归零、大信号也会衰减 15~18%。
+    """
+
+    def __init__(self, mav: MavBackend):
+        self.mav = mav
+
+    def pose(self):
+        return self.mav.pose()
+
+    def poll(self):
+        self.mav.poll()
+
+    def pump(self, secs):
+        self.mav.pump(secs)
+
+    def send(self, v_cmd, yaw_cmd):
+        self.mav._last_cmd = (v_cmd, yaw_cmd)
+        self.mav.mc_fwd = clamp(v_cmd / GD_MAX_SPEED, -1.0, 1.0)
+        self.mav.mc_steer = clamp(yaw_cmd / GD_YAW_GAIN, -1.0, 1.0)
 
 
 class DriveController:

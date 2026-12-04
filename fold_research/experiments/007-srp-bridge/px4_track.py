@@ -115,6 +115,7 @@ class Px4Tracker:
         self.log = []                   # 每拍的 (t, cmd, act, ...)
         self.aborted = None
         self.pre_hover = None           # 悬停自检结果
+        self.fold_result = None         # 折展结果（见 fold_arm）
 
     # ---------------------------------------------------------- 基础
     def altitude(self) -> float:
@@ -160,6 +161,60 @@ class Px4Tracker:
             raise RuntimeError("无法进入 Offboard")
         print(f"  已切 Offboard，接管点 NED=({self.mav.n:+.3f},"
               f"{self.mav.e:+.3f},{self.mav.d:+.3f})")
+
+    # ---------------------------------------------------------- 折展（第 9 路摆臂）
+    def fold_arm(self, deg: float = 34.0, from_deg: float = 0.0,
+                 ramp_s: float = 0.7, hold_s: float = 3.5) -> dict:
+        """把第 9 路摆臂（`187 param7=1`）斜坡折到 deg 度，并等它稳定。
+
+        为什么必须在进近之前折好
+        ------------------------
+        34° 是地面工作角：轮子相对机身比桨位（0°）低 4.3 cm，机身站立
+        高度整体抬高，SRP 的 `ground_z = 0.095` 就是按这个构型标的。
+        2026-12-05 实测（`arm_steer_ab.py`）：
+            摆臂 0°  → +3.12 °/s（位移 0.041 m）
+            摆臂 34° → +29.85 °/s（位移 0.024 m）  ← 9.57 倍
+        009 之前的地面段只发了 `187 param7=2`（档位），**漏了 param7=1**，
+        摆臂一直停在 0°（airframe 的 `SIM_GZ_SV_DIS1 = 0`），
+        于是把 34° 的 30 °/s 白白丢成了 3 °/s。
+
+        ⚠️ 必须发**斜坡**而不是阶跃：`model.sdf` 的 JointPositionController
+           是纯位置 PID，没有速率参数，阶跃 0→34° 实测只要 289 ms
+           （峰值 177 °/s），而真机 1:5 涡杆只有 ~86 °/s。
+        ⚠️ 折展会让 4 个桨倾斜 34°，垂直推力掉 1−cos34° ≈ 17%，PX4 速度环
+           滞后会产生 ≈+0.2 m/s 的上升偏置（006 实测：悬停折展会爬 ~1 m）。
+           所以折完要留 hold_s 让它自己稳住，再做悬停自检 / 进近。
+        """
+        mav = self.mav
+        h0 = self.altitude()
+        p0 = (float(mav.n), float(mav.e))
+        print(f"  折展：摆臂 {from_deg:.0f}° → {deg:.0f}°（{ramp_s:.2f} s 斜坡，"
+              f"187 param7=1），当前 alt={h0:.2f} m")
+
+        n_steps = max(1, int(round(ramp_s / 0.05)))
+        for i in range(1, n_steps + 1):
+            a_deg = from_deg + (deg - from_deg) * i / n_steps
+            mav.cmd(187, a_deg / 26.0 - 1.0, 0, 0, 0, 0, 0, 1.0)   # 摆臂
+            mav.set_vel_ned(0.0, 0.0, 0.0)                        # 保持悬停
+            mav.poll()
+            time.sleep(ramp_s / n_steps)
+
+        # 锁存 + 等扰动衰减（187 本身无超时，重发只是保险）
+        t_end = time.time() + max(hold_s, 1.0)
+        while time.time() < t_end:
+            mav.cmd(187, deg / 26.0 - 1.0, 0, 0, 0, 0, 0, 1.0)
+            mav.set_vel_ned(0.0, 0.0, 0.0)
+            mav.poll()
+            time.sleep(0.1)
+
+        h1 = self.altitude()
+        drift = math.hypot(float(mav.n) - p0[0], float(mav.e) - p0[1])
+        self.fold_result = {"deg": deg, "ramp_s": ramp_s,
+                            "alt_before": h0, "alt_after": h1,
+                            "alt_rise": h1 - h0, "xy_drift": drift}
+        print(f"  折展完成：alt {h0:.2f} → {h1:.2f} m（{h1 - h0:+.2f} m），"
+              f"水平漂移 {drift:.3f} m")
+        return self.fold_result
 
     # ---------------------------------------------------------- 流式跟踪
     def send_setpoint(self, p, v, a, yaw, yaw_rate=0.0):

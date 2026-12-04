@@ -943,11 +943,45 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
         tracker.stream_interval()
         say("SITL 已就绪")
 
+        # ---- 地面驱动参数：每次运行显式写死 ----
+        # ⚠️ 当前装到 PX4 的 `4030_gz_airground` 里**一条 GD_ 参数都没有**
+        #    （grep 实测为空），所以这些值只可能来自 module.yaml 默认值，
+        #    或者上一次运行 PARAM_SET 后落盘的 parameters.bson。
+        #    009 曾把 GD_YAW_GAIN 改成 5.0 —— 一旦落盘就会一直生效，
+        #    且 ground_drive.cpp 头注释已把「GD_YAW_GAIN 1.5→5.0」列为
+        #    实测无效的手段。这里统一复位，保证每次跑的初值一致。
+        for _k, _v in (("GD_YAW_GAIN", 1.5), ("GD_TURN_SLOW", 1.0),
+                       ("GD_MAX_SPEED", 1.2), ("GD_MAX_OMEGA", 2400.0),
+                       ("GD_STICK_DZ", 0.15)):
+            tracker.mav.set_param(_k, _v)
+        tracker.mav.pump(0.8)
+        say("地面驱动参数已复位：GD_YAW_GAIN=1.5  GD_TURN_SLOW=1.0  "
+            "GD_MAX_SPEED=1.2  GD_MAX_OMEGA=2400  GD_STICK_DZ=0.15")
+
         # 起飞到轨迹起点略高一点：接管后先自然下降到轨迹起点高度，
         # 避免一上来就要求「往上爬」而触发位置环的大加速度。
-        take_alt = float(alt if alt is not None else p_end[2] + 0.3)
+        # ⚠️ 必须用**起点**高度：009 之前写成 `p_end[2] + 0.3`（终点=地面
+        #    0.095 → 0.395 m），于是先爬到 0.4 m 再被位置环硬拉到 1.49 m。
+        #    现在折展也在这之后做，0.4 m 高度折展太贴近地面。
+        p_start = np.asarray(traj.position(0.0), dtype=float)
+        take_alt = float(alt if alt is not None
+                         else max(float(p_start[2]), float(p_end[2])) + 0.3)
         tracker.takeoff(take_alt)
         tracker.switch_offboard()
+
+        # ---- 折展到地面构型（必须在进近之前）----
+        # 34° 时轮子比桨位（0°）低 4.3 cm，机身站立高度、SRP 的 ground_z=0.095
+        # 都是按这个构型标的。
+        # ⚠️ 009 之前这里漏发了 `187 param7=1`，摆臂一直停在 0°（airframe 的
+        #    `SIM_GZ_SV_DIS1=0`），实测地面段只有 3~5 °/s。
+        #    2026-12-05 A/B（arm_steer_ab.py）：0° → 3.12 °/s，34° → 29.85 °/s。
+        fold_deg = float(tdc.get("fold_deg", 34.0))
+        if fold_deg > 0.0:
+            tracker.fold_arm(
+                fold_deg,
+                ramp_s=float(tdc.get("fold_ramp_s", 0.7)),
+                hold_s=float(tdc.get("fold_hold_s", 3.5)))
+
         hov = tracker.hover_check(float(t["pre_hover_s"]),
                                   float(t["pre_hover_tol_m"]))
         if not hov["ok"]:
@@ -976,44 +1010,98 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
         drive_dist = 0.0
         drive_head = 0.0
         drive_v = 0.0
-        drive_samples = []
+        drive_err = float("nan")
+        drive_t = 0.0
+        drive_log = []
         if res.get("touched"):
-            drive_speed = float(tdc.get("ground_drive_speed", 0.3))
-            drive_secs = float(tdc.get("ground_drive_duration_s", 2.0))
-            say(f"验证地面接管：mc_fwd={drive_speed} + aux2=+1 行驶 {drive_secs:.1f} s")
+            # 地面段：**两阶段 bang-bang**（原地满舵转 → 直行）。
+            #
+            # 为什么不用纯跟踪连续控制：ground_drive 的差速转向上死区是**绝对量**
+            # （归一化 ctrl_diff ≈ 0.035）。算一下 w 对应的 ctrl_diff：
+            #     ctrl_diff = w × W/2 × gear/(R×max_omega) = w × 0.0825 × 0.667
+            #     w=0.30 → 0.0165（小于死区，只剩 4.3% 效率）
+            #     w=0.675 → 0.037（刚过死区，6.7%）
+            #     w=1.50 → 0.0825（开关控制，振荡）
+            # 实测两难：给小了转不动，给大了振荡（航向偏 28.8° vs 60.1°）。
+            #
+            # 满舵（mc_steer=±1）对应 ctrl_diff=0.275，是死区的 8 倍 ⇒ 可靠。
+            # 所以先原地转到位、再直行，不做"边走边修"。
+            from drive_controller import McBackend, GD_YAW_GAIN
+            off = tdc.get("ground_target_offset") or [0.0, -1.0]
             p0 = (float(tracker.mav.n), float(tracker.mav.e))
             yaw0 = float(tracker.mav.psi)
-            tracker.mav.mc_fwd = drive_speed
-            # aux2 = +1 是 ground_drive::updateModeSwitch() 的切模式信号
-            # （GD_MODE_AUX 默认 2）；只发 pitch 不带 aux 的话模式不切，
-            # driveWheels() 会把轮子锁死。
+            tgt_n = p0[0] + float(off[1])      # ENU y(北) → NED n
+            tgt_e = p0[1] + float(off[0])      # ENU x(东) → NED e
+            psi_want = math.atan2(tgt_e - p0[1], tgt_n - p0[0])
+            say(f"地面两阶段：从 ({p0[0]:+.2f}, {p0[1]:+.2f}) 去 "
+                f"({tgt_n:+.2f}, {tgt_e:+.2f})，目标航向 "
+                f"{math.degrees(psi_want):+.1f}°（当前 {math.degrees(yaw0):+.1f}°）")
             tracker.mav.mc_aux2 = 1.0
+            # 不碰 GD_YAW_GAIN：1.5 是 module.yaml 默认值，满舵就对应
+            # w_cmd = 1.5 rad/s。之前设成 5.0 是错的（ground_drive.cpp 头注释
+            # 已列为「实测无效手段」，且 2026-12-05 A/B 证明变量是摆臂角）。
+            tracker.mav.pump(0.6)
+            mc = McBackend(tracker.mav)
             t_d0 = time.time()
-            while time.time() - t_d0 < drive_secs:
-                tracker.mav.poll()
-                drive_samples.append((time.time() - t_d0,
-                                      float(tracker.mav.n),
-                                      float(tracker.mav.e)))
-                time.sleep(0.02)
-            tracker.mav.mc_fwd = None
-            tracker.mav.mc_aux2 = 0.0
-            tracker.mav.pump(0.5)                       # 松杆，看它是否停稳
+            tol_psi = math.radians(float(tdc.get("ground_psi_tol_deg", 6.0)))
+            tol_arr = float(tdc.get("ground_arrive_m", 0.30))
+            tmo = float(tdc.get("ground_timeout_s", 40.0))
+            phase = "turn"
+            try:
+                # ---- 阶段 1：原地满舵转到目标航向 ----
+                while time.time() - t_d0 < tmo * 0.6:
+                    tracker.mav.poll()
+                    err_psi = px4_track.wrap_pi(psi_want - float(tracker.mav.psi))
+                    drive_log.append({
+                        "t": time.time() - t_d0, "n": float(tracker.mav.n),
+                        "e": float(tracker.mav.e), "psi": float(tracker.mav.psi),
+                        "v": 0.0, "w": math.copysign(1.0, err_psi)
+                        if abs(err_psi) > tol_psi else 0.0,
+                        "remain": math.hypot(tgt_n - tracker.mav.n,
+                                             tgt_e - tracker.mav.e)})
+                    if abs(err_psi) <= tol_psi:
+                        break
+                    mc.send(0.0, math.copysign(GD_YAW_GAIN, err_psi))  # 满舵
+                    time.sleep(0.05)
+                t_turn = time.time() - t_d0
+                # ---- 阶段 2：直行到目标 ----
+                phase = "drive"
+                d_tot = math.hypot(tgt_n - p0[0], tgt_e - p0[1])
+                dir_n = (tgt_n - p0[0]) / max(d_tot, 1e-6)
+                dir_e = (tgt_e - p0[1]) / max(d_tot, 1e-6)
+                while time.time() - t_d0 < tmo:
+                    tracker.mav.poll()
+                    dn = float(tracker.mav.n) - p0[0]
+                    de = float(tracker.mav.e) - p0[1]
+                    prog = dn * dir_n + de * dir_e
+                    drive_log.append({
+                        "t": time.time() - t_d0, "n": float(tracker.mav.n),
+                        "e": float(tracker.mav.e), "psi": float(tracker.mav.psi),
+                        "v": float(tdc.get("ground_drive_speed", 0.5)),
+                        "w": 0.0, "remain": d_tot - prog})
+                    if prog >= d_tot - tol_arr:
+                        break
+                    mc.send(float(tdc.get("ground_drive_speed", 0.5)), 0.0)
+                    time.sleep(0.05)
+            except Exception as e:                    # noqa: BLE001
+                warn(f"地面段异常：{e}")
+            finally:
+                tracker.mav.mc_fwd = None
+                tracker.mav.mc_steer = 0.0
+                tracker.mav.mc_aux2 = 0.0
+                tracker.mav.pump(0.4)
+            drive_t = time.time() - t_d0
             p1 = (float(tracker.mav.n), float(tracker.mav.e))
+            drive_err = math.hypot(p1[0] - tgt_n, p1[1] - tgt_e)
             drive_dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
             drive_head = abs(math.degrees(
                 px4_track.wrap_pi(float(tracker.mav.psi) - yaw0)))
-            # 判据用**稳态速度**而不是总距离：距离取决于配了多长时间，
-            # 而切模式 + 舵机到 135° 需要时间，前半段本来就几乎不走。
-            half = [s for s in drive_samples if s[0] >= drive_secs / 2]
-            if len(half) >= 2:
-                db = math.hypot(half[-1][1] - half[0][1],
-                                half[-1][2] - half[0][2])
-                dt_b = half[-1][0] - half[0][0]
-                drive_v = db / dt_b if dt_b > 1e-6 else 0.0
-            want_v = float(tdc.get("ground_drive_min_speed", 0.2))
-            drive_ok = drive_v >= want_v and drive_head < 10.0
-            say(f"  总行驶 {drive_dist:.3f} m，后半段稳态 {drive_v:.3f} m/s"
-                f"（要求 ≥{want_v}），航向偏差 {drive_head:.1f}°")
+            drive_v = drive_dist / max(drive_t, 1e-6)
+            arrived = drive_err <= tol_arr
+            drive_ok = arrived
+            say(f"  阶段1 转向 {t_turn:.1f} s；总 {drive_t:.1f} s，"
+                f"位移 {drive_dist:.3f} m，终点误差 {drive_err:.3f} m"
+                f"（要求 ≤{tol_arr}），航向变化 {drive_head:.1f}°")
 
         if tracker.mav.armed:
             say(f"保持 armed（地面驱动需要电机通电），alt={tracker.altitude():.2f} m")
@@ -1040,9 +1128,9 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
             f"{v_h_t:.3f} m/s（目标 {want_h}±{tol_h}）")
         add(v_z_t <= 0.0 and abs(v_z_t) <= want_n + 1e-3, "④ 触地法向速度",
             f"{v_z_t:+.3f} m/s（要求 −{want_n} ≤ v ≤ 0）")
-        add(drive_ok, "⑤ 地面接管（能开走）",
-            f"稳态 {drive_v:.3f} m/s（要求 ≥{float(tdc.get('ground_drive_min_speed', 0.2))}）"
-            f"，总行驶 {drive_dist:.3f} m，航向偏差 {drive_head:.1f}°")
+        add(drive_ok, "⑤ 地面闭环（开到指定点）",
+            f"终点误差 {drive_err:.3f} m（要求 ≤{float(tdc.get('ground_arrive_m', 0.30))}）"
+            f"，行驶 {drive_dist:.3f} m / {drive_t:.1f} s，航向偏 {drive_head:.1f}°")
 
         print("\n" + "=" * 74)
         for it in items:
@@ -1064,10 +1152,14 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
         out = {"ok": ok, "criteria": items, "touchdown_result": res,
                "ground_drive": {"ok": drive_ok, "dist_m": round(drive_dist, 4),
                                  "steady_mps": round(drive_v, 4),
+                                 "arrive_err_m": (round(drive_err, 4)
+                                                   if drive_err == drive_err else None),
+                                 "duration_s": round(drive_t, 3),
                                  "heading_err_deg": round(drive_head, 2),
-                                 "samples": [[round(s[0], 3), round(s[1], 4),
-                                              round(s[2], 4)]
-                                             for s in drive_samples]},
+                                 "track": [[round(float(v.get(k, 0)), 4)
+                                            for k in ("t", "n", "e", "psi",
+                                                      "v", "w", "remain")]
+                                           for v in drive_log]},
                "traj_duration_s": round(T, 4),
                "traj_pieces": len(traj.pieces),
                "traj_end_enu": [round(float(x), 4) for x in p_end],

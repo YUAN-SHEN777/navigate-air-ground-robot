@@ -139,7 +139,14 @@
     "_descent_说明": "下降主体段的峰值下降速度。⚠️ 不能用单段多项式从 vz=0 直接收到 −0.08：那样平均只有 0.04 m/s，降 1.3 m 要 33 s",
     "ground_height_m": 0.095,
     "_px4_ground_alt_说明": "PX4 EKF 高度下的站立值。实测解锁前 alt=0.03 m，与 SRP 坐标约定 ground_z=0.095 不是一回事（两者差一个模型原点偏移）",
-    "px4_ground_alt_m": 0.03,
+    "px4_ground_alt_m": 0.073,
+    "_px4_ground_alt_34deg_说明": "⚠️ 2026-12-05：0.03 是**摆臂 0°（旧流程）**下的值。现在进近前会先把摆臂折到 34°，轮子比桨位低 4.3 cm（model.sdf 几何：0° 轮底 −0.037 / 34° 轮底 −0.0801，相对 base_link），机身整体抬高 → EKF 站立值抬到 ≈0.073。首次跑完请用日志里的实际触地 alt 校正这一项",
+    "fold_deg": 34.0,
+    "_fold_说明": "进近前把第 9 路摆臂（187 param7=1）折到地面工作角。0=不折（旧行为，地面转向只有 3 °/s）",
+    "fold_ramp_s": 0.7,
+    "_fold_ramp_说明": "斜坡时长。model.sdf 的 JointPositionController 无速率限制，阶跃 0→34° 只要 289 ms（峰值 177 °/s），真机 1:5 涡杆只有 ~86 °/s",
+    "fold_hold_s": 3.5,
+    "_fold_hold_说明": "折完等待时间。折展使四桨倾斜 34°，垂直推力掉 1−cos34°≈17%，PX4 速度环滞后会产生 ≈+0.2 m/s 上升偏置（006 实测悬停折展会爬 ~1 m），必须等它稳住再做悬停自检",
     "descent_duration_s": 5.6,
     "cushion_duration_s": 0.8,
     "cushion_height_m": 0.19,
@@ -155,7 +162,16 @@
     "_ground_drive_说明": "触地后验证接管：mc_fwd 行驶 speed x duration。ground_drive 的 driveWheels() 只认 manual_control_setpoint，AUTO.EXTERNAL1 下不发摇杆输入轮子会被锁死（001 里「触地后轮子不转」就是这个原因）",
     "ground_drive_duration_s": 2.0,
     "ground_drive_min_speed": 0.15,
-    "_ground_drive_min_说明": "mc_fwd=0.3 → 模块 v_sp=1.2x0.3=0.36 m/s，实测稳态 0.191，比值 0.53 与 002 的 ODOM_SKID=0.521 吻合 —— 差的是地面打滑，不是控制问题。判据按打滑后的物理值定 0.15"
+    "_ground_drive_min_说明": "mc_fwd=0.3 → 模块 v_sp=1.2x0.3=0.36 m/s，实测稳态 0.191，比值 0.53 与 002 的 ODOM_SKID=0.521 吻合 —— 差的是地面打滑，不是控制问题。判据按打滑后的物理值定 0.15",
+    "_ground_target_说明": "地面闭环目标 = 落点 + 该 ENU 偏移（向南 1 m）。GD_YAW_GAIN 实为 1.5 rad/s（非 0.15），打滑后 0.675 rad/s = 38.7 deg/s，转 90 度只需 2.3 s，纯跟踪完全够用",
+    "ground_timeout_s": 40.0,
+    "ground_target_offset": [
+      0.0,
+      -1.0
+    ],
+    "ground_arrive_m": 0.3,
+    "_ground_w_max_说明": "纯跟踪的偏航率上限。实测死区约在 ctrl_diff≈0.035（归一化差速），对应 w≈1.2 rad/s，所以 w_max 必须给到 1.5 才能穿透；v_cruise 降到 0.15 后纯跟踪增益只有 1.0/rad，alpha 要 86 度才饱和，不会变成开关控制",
+    "ground_psi_tol_deg": 6.0
   },
   "scene": {
     "_说明": "来自 air_ground_navigation/TEST_WORLD.md 的 SDF 描述",
