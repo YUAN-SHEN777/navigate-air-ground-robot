@@ -966,6 +966,55 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
             ground_alt=float(tdc.get("px4_ground_alt_m", 0.03)))
         res = getattr(tracker, "touchdown_result", {}) or {}
 
+        # ---- 地面接管验证：真的驱动轮子 ----
+        # 切进 AUTO.EXTERNAL1 只是「交出了控制权」，不等于轮子会转。
+        # ⚠️ ground_drive 的 driveWheels() 只认 manual_control_setpoint；
+        #    接地瞬间没有摇杆输入会把轮子锁死（001 里"触地后轮子不转"就是这个）。
+        #    MavBackend.mc_fwd 非 None 时，poll() 每拍补一条 MANUAL_CONTROL
+        #    （x = mc_fwd×1000，z = 500 中位），模块的 fwd = pitch + throttle。
+        drive_ok = False
+        drive_dist = 0.0
+        drive_head = 0.0
+        drive_v = 0.0
+        drive_samples = []
+        if res.get("touched"):
+            drive_speed = float(tdc.get("ground_drive_speed", 0.3))
+            drive_secs = float(tdc.get("ground_drive_duration_s", 2.0))
+            say(f"验证地面接管：mc_fwd={drive_speed} + aux2=+1 行驶 {drive_secs:.1f} s")
+            p0 = (float(tracker.mav.n), float(tracker.mav.e))
+            yaw0 = float(tracker.mav.psi)
+            tracker.mav.mc_fwd = drive_speed
+            # aux2 = +1 是 ground_drive::updateModeSwitch() 的切模式信号
+            # （GD_MODE_AUX 默认 2）；只发 pitch 不带 aux 的话模式不切，
+            # driveWheels() 会把轮子锁死。
+            tracker.mav.mc_aux2 = 1.0
+            t_d0 = time.time()
+            while time.time() - t_d0 < drive_secs:
+                tracker.mav.poll()
+                drive_samples.append((time.time() - t_d0,
+                                      float(tracker.mav.n),
+                                      float(tracker.mav.e)))
+                time.sleep(0.02)
+            tracker.mav.mc_fwd = None
+            tracker.mav.mc_aux2 = 0.0
+            tracker.mav.pump(0.5)                       # 松杆，看它是否停稳
+            p1 = (float(tracker.mav.n), float(tracker.mav.e))
+            drive_dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            drive_head = abs(math.degrees(
+                px4_track.wrap_pi(float(tracker.mav.psi) - yaw0)))
+            # 判据用**稳态速度**而不是总距离：距离取决于配了多长时间，
+            # 而切模式 + 舵机到 135° 需要时间，前半段本来就几乎不走。
+            half = [s for s in drive_samples if s[0] >= drive_secs / 2]
+            if len(half) >= 2:
+                db = math.hypot(half[-1][1] - half[0][1],
+                                half[-1][2] - half[0][2])
+                dt_b = half[-1][0] - half[0][0]
+                drive_v = db / dt_b if dt_b > 1e-6 else 0.0
+            want_v = float(tdc.get("ground_drive_min_speed", 0.2))
+            drive_ok = drive_v >= want_v and drive_head < 10.0
+            say(f"  总行驶 {drive_dist:.3f} m，后半段稳态 {drive_v:.3f} m/s"
+                f"（要求 ≥{want_v}），航向偏差 {drive_head:.1f}°")
+
         if tracker.mav.armed:
             say(f"保持 armed（地面驱动需要电机通电），alt={tracker.altitude():.2f} m")
         else:
@@ -991,6 +1040,9 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
             f"{v_h_t:.3f} m/s（目标 {want_h}±{tol_h}）")
         add(v_z_t <= 0.0 and abs(v_z_t) <= want_n + 1e-3, "④ 触地法向速度",
             f"{v_z_t:+.3f} m/s（要求 −{want_n} ≤ v ≤ 0）")
+        add(drive_ok, "⑤ 地面接管（能开走）",
+            f"稳态 {drive_v:.3f} m/s（要求 ≥{float(tdc.get('ground_drive_min_speed', 0.2))}）"
+            f"，总行驶 {drive_dist:.3f} m，航向偏差 {drive_head:.1f}°")
 
         print("\n" + "=" * 74)
         for it in items:
@@ -1010,6 +1062,12 @@ def do_land(cfg, run_dir: str, alt: float | None, no_launch: bool,
                             *[f"{x:.6f}" for x in r["act"]],
                             *[f"{x:.6f}" for x in r["cmd_v"]]])
         out = {"ok": ok, "criteria": items, "touchdown_result": res,
+               "ground_drive": {"ok": drive_ok, "dist_m": round(drive_dist, 4),
+                                 "steady_mps": round(drive_v, 4),
+                                 "heading_err_deg": round(drive_head, 2),
+                                 "samples": [[round(s[0], 3), round(s[1], 4),
+                                              round(s[2], 4)]
+                                             for s in drive_samples]},
                "traj_duration_s": round(T, 4),
                "traj_pieces": len(traj.pieces),
                "traj_end_enu": [round(float(x), 4) for x in p_end],

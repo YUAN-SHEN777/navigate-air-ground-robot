@@ -210,9 +210,14 @@ class MavBackend:
         self.vn = self.ve = float("nan")
         self.psi = 0.0
         self._last_cmd = (0.0, 0.0)
-        # 非 None 时每拍补一条 MANUAL_CONTROL（pitch = 该值）
+        # 非 None 时每拍补一条 MANUAL_CONTROL（x = mc_fwd）
         # ⚠️ z 必须发 500（中位），发 0 等于油门全收 → 车会倒着开
         self.mc_fwd = None
+        # 非 0 时同一帧带上 aux2（GD_MODE_AUX 默认 2，+1=地面档/-1=空中档）
+        # ⚠️ 不带它的话 ground_drive 的 updateModeSwitch() 会因
+        #    |aux| < 0.2 直接 return，模式永远进不了 ground，
+        #    于是 driveWheels() 的门控把轮子锁死（实测纹丝不动）。
+        self.mc_aux2 = 0.0
 
     # ---------------- 底层 ----------------
     def send_msg(self, m):
@@ -264,8 +269,19 @@ class MavBackend:
         if self.mc_fwd is not None:
             # 模块的 driveWheels() 只认 manual_control_setpoint；接地瞬间没摇杆
             # 输入会把轮子锁死（把 0.5 m/s 直接刹掉 25%）。
+            #
+            # ⚠️ 必须同时带 aux2：ground_drive::updateModeSwitch() 靠
+            #    getAux(mcs, GD_MODE_AUX=2) 切空/地模式，|aux| < 0.2 直接
+            #    return。2026-12-04 实测：pitch=0.3、valid=True 都正常，
+            #    但 aux2 为 0 → 模式没切 → 轮子纹丝不动（0.021 m/2 s）。
+            # MAVLink_manual_control 的参数顺序（pymavlink v20）：
+            #   target,x,y,z,r,buttons,buttons2,enabled_extensions,s,t,aux1..aux6
+            # enabled_extensions 位：bit0=s, bit1=t, bit2=aux1, bit3=aux2 ...
+            ext = (1 << 3) if self.mc_aux2 else 0
+            aux2 = int(clamp(self.mc_aux2, -1.0, 1.0) * 1000)
             self.send_msg(mav_common.MAVLink_manual_control_message(
-                1, int(clamp(self.mc_fwd, -1.0, 1.0) * 1000), 0, 500, 0, 0))
+                1, int(clamp(self.mc_fwd, -1.0, 1.0) * 1000), 0, 500, 0, 0,
+                0, ext, 0, 0, 0, aux2, 0, 0, 0, 0))
         self.drain()
 
     def set_vel_ned(self, vn, ve, vd, yaw_rate=0.0):
@@ -290,10 +306,17 @@ class MavBackend:
             0.0, 0.0, 0.0, vn, ve, 0.0, 0.0, 0.0, 0.0, 0.0, yaw_rate_cmd))
 
     def pump(self, secs):
+        """保持链路 secs 秒（含 `mc_fwd`）。
+
+        ⚠️ 内部必须走 `poll()`。早期版本这里是「heartbeat + drain」的独立实现，
+        和 `poll()` 重复但少了 `mc_fwd` 那一段 —— 结果是设了 `mav.mc_fwd = 0.3`
+        再调 `pump()`，**一条 MANUAL_CONTROL 都没发出去**，切进 AUTO.EXTERNAL1
+        后机器人纹丝不动。
+        实测（2026-12-04，007 land）：地面行驶 0.021 m，要求 >0.3 m。
+        """
         t_end = time.time() + secs
         while time.time() < t_end:
-            self.heartbeat()
-            self.drain()
+            self.poll()
             time.sleep(0.02)
 
     def wait_ready(self, timeout=40.0):
