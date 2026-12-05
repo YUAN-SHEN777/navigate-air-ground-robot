@@ -217,6 +217,13 @@ def main() -> int:
     ap.add_argument("--drive-after", type=float, default=8.0,
                     help="触地后再直线行驶多少秒（0=不走）。世界已扩到 "
                          "x∈[-6,12]，落点 x=6.0 后还有 6 m 余量")
+    ap.add_argument("--maze-plan", default=None,
+                    help="触地后跟的地面 MINCO 轨迹（如 capture/plan_maze.yaml）。"
+                         "给了就**不再**跑定速直行 —— 那条是开环摇杆，实测同一"
+                         "0.36 m/s 指令两轮跑出 0.66 和 0.20 m/s，速度完全不受控。"
+                         "轨迹首帧必须是 (0,0)：run_follow 会把它对齐到落地点。")
+    ap.add_argument("--maze-speed", type=float, default=1.0,
+                    help="迷宫轨迹的速度缩放（1.0 = 生成时的 0.55 m/s 峰值）")
     ap.add_argument("--handover-speed", type=float, default=0.36,
                     help="触地交接速度 m/s，应与 MINCO 终端水平速度一致，避免落地减速")
     ap.add_argument("--fold-alt", type=float, default=None,
@@ -332,6 +339,26 @@ def main() -> int:
         if not ensure_mode(mav, M_MAIN_AUTO, M_SUB_TAKEOFF, "AUTO.TAKEOFF"):
             say("✘ 无法进入 AUTO.TAKEOFF")
             return 4
+        # ⚠️ **必须显式解锁**。
+        #    原版这里没写 arm —— 它依赖 ① 地面段 `enter_ground_drive()`
+        #    里发的 ARM(400)。一旦 `--skip-ground` 跳过地面段，
+        #    飞机就从未解锁，AUTO.TAKEOFF 下电机不转、永远停在 0 高度。
+        #    2026-12-06 实测：`到达 -0.08 m`、goto_abs 超时 4.95 m、
+        #    降落 t=0 就判触地，整条链路空跑。
+        #    与 `Px4Tracker.takeoff()` 一样要重试：commander 的健康检查
+        #    会稍晚才通过。
+        if not mav.armed:
+            for _k in range(1, 13):
+                mav.cmd(px4_track.CMD_ARM, 1.0)
+                mav.pump(1.0)
+                if mav.armed:
+                    say(f"  解锁成功（第 {_k} 次尝试）")
+                    break
+            else:
+                say("✘ 解锁失败（连续 12 次被拒，检查 EKF/健康状态）")
+                return 4
+        else:
+            say("  已处于解锁状态（地面段留下的）")
         take_alt = float(p_start[2]) + 0.3
         t0 = time.time()
         while time.time() - t0 < 30.0:
@@ -406,6 +433,52 @@ def main() -> int:
             fold_acc_s=float(tdc.get("fold_acc_s", 0.25)),
             ground_alt=float(tdc.get("px4_ground_alt_m", 0.073)),
             hold_s=float(tdc.get("hold_s", 10.0)))
+
+        # ★★ 触地后立刻刹车。
+        #    触地前预置 mc_fwd 是为了「落地→轮驱无减速」，但**触地之后**它
+        #    会变成沿航向的持续前冲：`track()` 内部只是 break 出循环，收尾
+        #    （写 CSV、打印）期间 MANUAL_CONTROL 仍以 0.36 m/s 前进。
+        #    2026-12-06 实测：落点 ENU(6.09,-1.72) 是迷宫入口，但等
+        #    `run_follow` 真正接管时车已冲到 (7.24,-1.13) —— 距
+        #    `maze_wall_a`(x∈[7.4,7.6]) 只剩 0.16 m，滑行 1.28 m。
+        #    迷宫轨迹是**绝对几何**的（必须从入口进），`run_follow` 又把首帧
+        #    对齐到车当前位置 ⇒ 整条轨迹被平移 1.28 m 直接顶进墙里，
+        #    前进量 −0.01 m/s、航向差恒 −70.6°、5.4 s 就判停滞。
+        #    ⇒ 必须在触地后**立即**把摇杆归零（MANUAL_CONTROL 继续发零杆，
+        #      保持 manual_control_setpoint 有效，否则 POSCTL/GROUND_DRIVE
+        #      的 mode_req_manual_control 会失败）。
+        mav.mc_fwd = 0.0
+        mav.mc_steer = 0.0
+        mav.pump(0.3)
+        say("  触地后摇杆归零（阻止继续前冲）")
+
+        # ★ 逐帧落盘 —— **纯记录，不参与任何控制**。
+        #   终端每秒只打印一行「水平误差」，看不到那 1 s 里发生了什么；
+        #   这个文件每 20 ms 一行，能把「突跳」定位到具体帧：
+        #     cmd_n/e 自己跳   → 设定值问题（接管点 / 平移逻辑）
+        #     cmd 平滑、act 被甩开 → PX4 跟踪问题
+        #   2026-12-05 实测到 t=1.00 s 水平误差 0.643 m 后又在 t=2.0 s 收回
+        #   到 0.121 m，终端日志分辨不出是哪一种，必须靠这个文件。
+        try:
+            csv_path = os.path.join(HERE, run_dir, "track_full_chain.csv")
+            rows_log = getattr(tracker, "log", None) or []
+            with open(csv_path, "w", encoding="utf-8") as f:
+                f.write("t,cmd_n,cmd_e,cmd_d,act_n,act_e,act_d,"
+                        "cv_n,cv_e,cv_d,av_n,av_e,cmd_yaw,act_yaw,executor\n")
+                for r in rows_log:
+                    c, ac = r["cmd"], r["act"]
+                    cv, av = r["cmd_v"], r["act_v"]
+                    f.write(f"{r['t']:.3f},"
+                            f"{c[0]:.4f},{c[1]:.4f},{c[2]:.4f},"
+                            f"{ac[0]:.4f},{ac[1]:.4f},{ac[2]:.4f},"
+                            f"{cv[0]:.4f},{cv[1]:.4f},{cv[2]:.4f},"
+                            f"{av[0]:.4f},{av[1]:.4f},"
+                            f"{r['cmd_yaw']:.4f},{r['act_yaw']:.4f},"
+                            f"{r.get('executor', '')}\n")
+            say(f"  逐帧日志 → {csv_path}（{len(rows_log)} 帧）")
+        except Exception as e:                                   # noqa: BLE001
+            say(f"  ⚠️ 写逐帧 CSV 失败：{e}")
+
         res = getattr(tracker, "touchdown_result", {}) or {}
         td = res.get("touchdown") or {}
         say(f"  触地：水平 {td.get('h', float('nan')):.3f} m/s，"
@@ -413,10 +486,85 @@ def main() -> int:
             f"实测 {td.get('vz_act', float('nan')):.3f} m/s"
             f"（EKF d={td.get('ekf_d', float('nan')):.3f}）")
 
-        # ---- 触地后继续直线行驶（验证交接 + 演示）----
+        # ---- 触地后跟地面迷宫轨迹（MINCO 闭环，替代定速直行）----
+        maze_res = None
+        if args.maze_plan:
+            mz = args.maze_plan
+            if not os.path.isabs(mz) and not os.path.exists(mz):
+                mz = os.path.join(HERE, mz)
+            say(f"\n  触地后跟迷宫轨迹 {mz}")
+            ok, waited = wait_gear_engaged()
+            say(f"  档位啮合：{'✓' if ok else '⚠️ 超时'}（等 {waited:.2f} s，"
+                f"桨指令 {read_prop_omega()}）")
+            pt0 = GZ.gz_pose_enu(args.world)
+            t0 = time.time()
+            # ★ 触地后必须**分清两件事**：车真的偏了，还是 EKF 偏了。
+            #   触地冲击会让 EKF 水平位置跳变（记忆里已记录垂直速度飙到
+            #   3.7 m/s 的实例），而 `run_follow` 用 `mav.pose()`（EKF）
+            #   做首帧对齐 ⇒ EKF 一偏，整条迷宫轨迹就跟着平移。
+            #   这里同时打印 Gazebo 真值与 EKF，两者一比即可定性。
+            try:
+                _en = mav.pose()
+                _near = float(math.hypot(_en[0] + 1.7, _en[1] - 6.0))
+                say("  迷宫起点对照：")
+                say(f"    EKF(NED→ENU)  e={_en[1]:+.3f} n={_en[0]:+.3f}"
+                    f"   距入口(6.0,-1.7) {_near:.3f} m")
+                if pt0:
+                    _tn, _te = pt0[1], pt0[0]
+                    say(f"    Gazebo 真值    e={_te:+.3f} n={_tn:+.3f}"
+                        f"   距入口 {math.hypot(_te - 6.0, _tn + 1.7):.3f} m")
+                    say(f"    EKF−真值      Δe={_en[1]-_te:+.3f} "
+                        f"Δn={_en[0]-_tn:+.3f}")
+                else:
+                    say("    Gazebo 真值：⚠️ 读不到")
+            except Exception as _e:                              # noqa: BLE001
+                say(f"    起点对照失败：{_e}")
+            # `run_follow` 会把轨迹首帧 (0,0) 对齐到**车当前位置**，
+            # 所以 plan_maze.yaml 里必须是相对坐标（见 gen_maze_plan.py）。
+            gargs2 = argparse.Namespace(**vars(args))
+            gargs2.speed = args.maze_speed
+            gargs2.ld, gargs2.k_psi, gargs2.ff = 0.18, 1.2, 0.0
+            gargs2.arrive_s, gargs2.arrive_m = 0.10, 0.10
+            g2 = GF.run_follow(mz, gargs2, mav=mav)
+            dt = time.time() - t0
+            pt1 = GZ.gz_pose_enu(args.world)
+            say(f"  迷宫结果：终点误差 {g2['arrive_err_m']:.3f} m，"
+                f"横向 RMS {g2['lat_rms_m']:.3f} m，{g2['duration_s']:.1f} s，"
+                f"{'✅ 5/5' if g2['all_ok'] else '⚠️ 有未通过项'}")
+            for _k, _v in g2["criteria"].items():
+                if not _v["ok"]:
+                    say(f"    ❌ {_k}: {_v['detail']}")
+            if pt0 and pt1:
+                tn = pt1[1] - pt0[1]
+                te = pt1[0] - pt0[0]
+                say(f"  └ 真值位移：Δn={tn:+.2f} m，Δe={te:+.2f} m，"
+                    f"直线距离 {math.hypot(tn, te):.2f} m（用时 {dt:.1f} s）")
+            else:
+                say("  └ 真值对照：⚠️ 读不到 Gazebo 真值")
+            # ★ 逐帧落盘（纯记录）：没有这个文件就无法事后验证
+            #   「车到底是绕过墙还是穿墙」。`run_follow` 的 log 里
+            #   n/e 是 EKF 值，与 Gazebo 真值实测只差 0.08 m，
+            #   而墙体余隙 0.65 m —— 足够判穿墙。
+            try:
+                csv_g = os.path.join(HERE, run_dir, "track_ground.csv")
+                cols = ("t", "n", "e", "psi", "s", "s_meas", "v_cmd",
+                        "v_along", "omega", "e_n", "e_s", "yaw_err", "remain")
+                with open(csv_g, "w", encoding="utf-8") as f:
+                    f.write(",".join(cols) + "\n")
+                    for r in (g2.get("log") or []):
+                        f.write(",".join(f"{float(r[k]):.4f}" for k in cols)
+                                + "\n")
+                say(f"  地面段逐帧日志 → {csv_g}"
+                    f"（{len(g2.get('log') or [])} 帧）")
+            except Exception as _e:                              # noqa: BLE001
+                say(f"  ⚠️ 写地面段 CSV 失败：{_e}")
+            maze_res = g2
+
+        # ---- 触地后继续直线行驶（旧方式，验证交接 + 演示）----
+        #     给了 --maze-plan 就跳过这段，两者不要同时跑。
         drive_dist = float("nan")
         drive_speed = float("nan")
-        if args.drive_after > 0:
+        if args.drive_after > 0 and not args.maze_plan:
             say(f"\n  触地后继续直行 {args.drive_after:.1f} s @ {hs:.2f} m/s")
             # ⚠️ 必须等档位真正啮合到地面档再驱动轮子。
             #    `AirGroundMux` 按档位角把 PX4 的 control[0..3] 路由到
@@ -474,8 +622,14 @@ def main() -> int:
         say(f"  ④ 触地     水平 {td.get('h', float('nan')):.3f} / "
             f"法向指令 {td.get('vz', float('nan')):.3f} / "
             f"实测 {td.get('vz_act', float('nan')):.3f} m/s")
-        say(f"  ④b 直行     {drive_dist:.2f} m / {args.drive_after:.1f} s"
-            f"（均速 {drive_speed:.2f} m/s）")
+        if maze_res is not None:
+            say(f"  ④b 迷宫     终点误差 {maze_res['arrive_err_m']:.2f} m，"
+                f"横向 RMS {maze_res['lat_rms_m']:.2f} m / "
+                f"{maze_res['duration_s']:.1f} s"
+                f"（{'✅ 5/5' if maze_res['all_ok'] else '⚠️'}）")
+        else:
+            say(f"  ④b 直行     {drive_dist:.2f} m / {args.drive_after:.1f} s"
+                f"（均速 {drive_speed:.2f} m/s）")
         say(f"  ④c 落点     规划 ENU=({p_goal[0]:+.2f},{p_goal[1]:+.2f})")
         return 0
 

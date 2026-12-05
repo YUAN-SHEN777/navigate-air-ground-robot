@@ -109,7 +109,7 @@ CRIT_YAW_PEAK_DEG = 30.0
 # 取 0.12（最低实测值的 83%）仍能可靠区分「卡死（≈0）」与「正常」。
 CRIT_VMEAN_MPS = 0.12
 CRIT_VBACK_MPS = -0.03
-CRIT_DURATION_S = 25.0
+CRIT_DURATION_S = 25.0        # 默认判据（plan_ground.yaml 约 12 s，留 2 倍余量）
 
 
 def roll_for_omega(omega: float) -> float:
@@ -236,8 +236,14 @@ def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
 
     traj = Trajectory.from_yaml(cfg_path)
     path = Path(traj, speed_scale=args.speed)
+    # ⚠️ 时长上限不能写死 25 s：迷宫段 SRP 规划出来就是 33.86 s，
+    #    写死会在 40 s（=25×1.6）被砍掉，实测只跑完 69% 的弧长。
+    #    改成「参考时长 × 2 + 10 s」，既保留短轨迹的严格性，又不会
+    #    把长轨迹误杀。
+    dur_limit = max(CRIT_DURATION_S, path.T * 2.0 + 10.0)
     AB2.say(f"参考路径：{path.T:.2f} s / 弧长 {path.total:.3f} m / "
-            f"规划 v_max {path.speed.max():.3f} m/s（缩放 {args.speed:.2f}）")
+            f"规划 v_max {path.speed.max():.3f} m/s（缩放 {args.speed:.2f}）；"
+            f"时长上限 {dur_limit:.1f} s")
 
     if mav is None:
         mav = MavBackend(port=args.port, local=args.local)
@@ -269,6 +275,37 @@ def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
         p, _, _ = path.at(sq)
         return np.array([n0 + p[0], e0 + p[1]])
 
+    # ══════════ 起步前原地对准轨迹起点切向 ══════════
+    # 2026-12-06 实测（plan_lane4，max v 1.223）：落地航向 95.4°，而轨迹
+    # 起点切向只有 37.6°，差 −57.8°。纯跟踪一边以 0.8 m/s 前冲一边转，
+    #   转弯半径 = v/ω = 0.8 / 0.52 = 1.54 m
+    # 而迷宫通道净宽只有 1.8 m（半宽 0.9 m）⇒ 必然顶进 B 墙：
+    #   t=6 s   横向误差 −0.26 m
+    #   t=14 s  横向误差 −0.75 m，航向差一直 −50° 拉不回来
+    # 旧的 0.586 m/s 轨迹能跑通，是因为 0.55/0.52 = 1.06 m 勉强转得动。
+    # ⇒ 提速后**必须先原地 pivot 对准**，再开始跟轨迹。
+    _, psi_go, _ = path.at(0.0)
+    dpsi0 = wrap_pi(psi_go - psi0)
+    if abs(dpsi0) > math.radians(25.0):
+        AB2.say(f"  起步前原地对准：轨迹起点切向 {math.degrees(psi_go):+.1f}°，"
+                f"当前 {math.degrees(psi0):+.1f}°，"
+                f"差 {math.degrees(dpsi0):+.1f}°")
+        roll_turn = roll_for_omega(math.copysign(OMEGA_MAX, dpsi0))
+        t_p = time.time()
+        while time.time() - t_p < 15.0:
+            mav.poll()
+            err_now = wrap_pi(psi_go - float(mav.psi))
+            if abs(err_now) < math.radians(8.0):
+                break
+            mc.send_roll(0.0, roll_turn)
+            time.sleep(0.05)
+        mc.send_roll(0.0, 0.0)
+        mav.pump(0.5)
+        AB2.say(f"  对准完成：航向 {math.degrees(float(mav.psi)):+.1f}°"
+                f"（用 {time.time() - t_p:.1f} s，舵量 {roll_turn:+.2f}）")
+    else:
+        AB2.say(f"  起点航向差仅 {math.degrees(dpsi0):+.1f}°，直接起步")
+
     s_ref = 0.0
     log = []
     lat_list, yaw_list = [], []
@@ -280,7 +317,7 @@ def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
     while True:
         now = time.time()
         t_el = now - t_start
-        if t_el > CRIT_DURATION_S * 1.6:
+        if t_el > dur_limit * 1.6:
             AB2.say(f"⚠️ 超时 {t_el:.1f} s，停止")
             break
 
@@ -430,8 +467,8 @@ def run_follow(cfg_path: str, args, mav: MavBackend | None = None) -> dict:
                     f"最小沿航迹速度 {v_min:+.3f} ≥ {CRIT_VBACK_MPS} m/s"),
         "④ 平均前进速度": (v_mean >= CRIT_VMEAN_MPS,
                      f"{v_mean:.3f} m/s ≥ {CRIT_VMEAN_MPS}"),
-        "⑤ 总时长": (duration <= CRIT_DURATION_S,
-                  f"{duration:.1f} s ≤ {CRIT_DURATION_S}"),
+        "⑤ 总时长": (duration <= dur_limit,
+                  f"{duration:.1f} s ≤ {dur_limit:.1f}"),
     }
     return {
         "arrived": arrived, "arrive_err_m": arrive_err,

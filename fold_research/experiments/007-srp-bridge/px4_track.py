@@ -59,6 +59,42 @@ TYPE_MASK_POS_VEL_YAW = 512 | 2048 | 64 | 128 | 256   # = 3008
 # 忽略 force + yaw + 位置 + 加速度 → 只有速度+yaw_rate（P3 已验证的那一档）
 TYPE_MASK_VEL_YAW_RATE = 1991
 
+import re as _re
+
+_TRUTH_FILE = "/tmp/pose_stream.txt"
+
+
+def _truth_pose():
+    """从后台 `gz topic -e` 流里读 Gazebo 真值，零额外开销。
+
+    为什么要它：`gz_pose_enu()` 每次起子进程约 80 ms，进不了闭环。但
+    **EKF 的 d 会跳变**（记忆里已记录触地时垂直速度飙到 3.7 m/s 的实例），
+    只靠 EKF 分不清「飞机飞得差」还是「EKF 读数差」。
+    起流（宿主）：
+        GZ_PARTITION=fold gz topic -e -t /world/<w>/pose/info > /tmp/pose_stream.txt &
+    本函数只读该文件尾部 8 KB，取最后一个 airground_* 的 position。
+    """
+    try:
+        with open(_TRUTH_FILE, "rb") as f:
+            f.seek(0, 2)
+            sz = f.tell()
+            f.seek(max(0, sz - 8192))
+            txt = f.read().decode("utf-8", "ignore")
+    except Exception:                                            # noqa: BLE001
+        return None
+    i = txt.rfind('name: "airground')
+    if i < 0:
+        return None
+    m = _re.search(r"position\s*\{(.*?)\}", txt[i:], _re.S)
+    if not m:
+        return None
+    d = dict(_re.findall(r"(\w+):\s*(-?[\d.eE+-]+)", m.group(1)))
+    try:
+        return float(d["x"]), float(d["y"]), float(d["z"])
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
 CMD_ARM = 400
 CMD_SET_MODE = 176
 
@@ -227,8 +263,16 @@ class Px4Tracker:
             err = np.array([float(tgt_x) - float(mav.n),
                             float(tgt_y) - float(mav.e)])
             d = float(np.linalg.norm(err))
-            if d < tol:
-                print(f"  到达起点，剩余误差 {d:.3f} m（{time.time() - t0:.1f} s）")
+            # ★ 高度也必须到位再返回。
+            #   原版只看水平误差：`take_alt = p_start[2] + 0.3` 让飞机先爬到
+            #   1.8 m，而轨迹起点是 1.5 m；由于水平本来就在目标点（误差 0.06 m），
+            #   函数 **0.0 s 就返回**，飞机带着 0.29 m 的高度偏差进入 track()。
+            #   2026-12-06 实测后果：高度环与水平环互相拖累，水平误差从
+            #   0.001 m 滚到 0.907 m，21.05 s 的轨迹 12.58 s 就触地。
+            alt_err = abs(self.altitude() - alt)
+            if d < tol and alt_err < 0.10:
+                print(f"  到达起点，剩余误差 {d:.3f} m / 高度差 "
+                      f"{alt_err:.3f} m（{time.time() - t0:.1f} s）")
                 return True
             v = np.clip(1.5 * err, -vmax, vmax)
             p = np.array([float(tgt_x), float(tgt_y), -alt])
@@ -589,8 +633,12 @@ class Px4Tracker:
             if t_send >= next_show:
                 next_show = t_send + 1.0
                 eh = float(np.linalg.norm((act_p - cmd_p)[:2]))
+                _tp = _truth_pose()
+                _ts = (f"  真值高度 {_tp[2]:.2f} m"
+                       f"（EKF−真值 {self.altitude() - _tp[2]:+.2f}）"
+                       if _tp else "  真值：无流")
                 print(f"    t={t_send:5.2f}s  水平误差 {eh:.3f} m  "
-                      f"高度 {self.altitude():.2f} m", flush=True)
+                      f"高度(EKF) {self.altitude():.2f} m{_ts}", flush=True)
 
             # 触地检测（只在启用带速触地收尾时）
             if td_mode and not touched:

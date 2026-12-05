@@ -1,301 +1,300 @@
 {
-  "_说明": "007-srp-bridge 的全部参数。run.py 的默认值只从这里读，代码里不留魔法数。",
-  "_字段": {
-    "container": "Docker 环境（SRP 栈跑在容器里，宿主只有工作区挂载）",
-    "launch": "启动与就绪判据",
-    "capture": "发点与录制",
-    "check": "离线验收容差",
-    "scene": "测试场几何（用于自动核对越障余隙，不靠肉眼）"
-  },
-  "container": {
-    "name": "srp-jazzy",
-    "workspace": "/work/srp",
-    "install_setup": "/work/srp/install/setup.bash",
-    "ros_setup": "/opt/ros/jazzy/setup.bash",
-    "run_root": "/work/srp_runs",
-    "host_run_root": "~/srp_work/srp_runs",
-    "domain_id": 49,
-    "gz_partition": "srp_nav_cap",
-    "discovery_range": "LOCALHOST"
-  },
-  "launch": {
-    "entry_script": "scripts/hybrid_test_launch.sh",
-    "gui": false,
-    "rviz": false,
-    "odom_topic": "/odom",
-    "odom_wait_s": 180,
-    "odom_poll_s": 3,
-    "expected_clock_publishers": 1,
-    "clock_probe_retries": 12,
-    "map_warmup_s": 4.0,
-    "extra_args": [
-      "touchdown_h_speed:=0.36",
-      "touchdown_v_speed:=0.08",
-      "touchdown_runway:=1.5"
+ "_说明": "007-srp-bridge 的全部参数。run.py 的默认值只从这里读，代码里不留魔法数。",
+ "_字段": {
+  "container": "Docker 环境（SRP 栈跑在容器里，宿主只有工作区挂载）",
+  "launch": "启动与就绪判据",
+  "capture": "发点与录制",
+  "check": "离线验收容差",
+  "scene": "测试场几何（用于自动核对越障余隙，不靠肉眼）"
+ },
+ "container": {
+  "name": "srp-jazzy",
+  "workspace": "/work/srp",
+  "install_setup": "/work/srp/install/setup.bash",
+  "ros_setup": "/opt/ros/jazzy/setup.bash",
+  "run_root": "/work/srp_runs",
+  "host_run_root": "~/srp_work/srp_runs",
+  "domain_id": 49,
+  "gz_partition": "srp_nav_cap",
+  "discovery_range": "LOCALHOST"
+ },
+ "launch": {
+  "entry_script": "scripts/hybrid_test_launch.sh",
+  "gui": false,
+  "rviz": false,
+  "odom_topic": "/odom",
+  "odom_wait_s": 180,
+  "odom_poll_s": 3,
+  "expected_clock_publishers": 1,
+  "clock_probe_retries": 12,
+  "map_warmup_s": 4.0,
+  "extra_args": [
+   "touchdown_h_speed:=0.36",
+   "touchdown_v_speed:=0.08",
+   "touchdown_runway:=1.5"
+  ],
+  "_extra_args_说明": "递给 SRP planner 的额外 launch 参数。touchdown_h_speed>0 时MINCO 的终端速度改为 (h*cos(goal_yaw), h*sin(goal_yaw), -v)，触地速度来自轨迹边界条件本身，不再另拼一段多项式"
+ },
+ "capture": {
+  "trajectory_topic": "/navigation/minco_trajectory",
+  "trajectory_type": "air_ground_nav_interfaces/msg/HybridTrajectory",
+  "goal_topic": "/navigation/goal_pose",
+  "publish_retries": 6,
+  "publish_retry_wait_s": 8,
+  "settle_s": 30,
+  "between_goals_s": 6,
+  "goals": [
+   {
+    "label": "ground",
+    "x": 1.4,
+    "y": -1.7,
+    "z": 0.0,
+    "expect_dimensions": 2,
+    "expect_modes": [
+     0
     ],
-    "_extra_args_说明": "递给 SRP planner 的额外 launch 参数。touchdown_h_speed>0 时MINCO 的终端速度改为 (h*cos(goal_yaw), h*sin(goal_yaw), -v)，触地速度来自轨迹边界条件本身，不再另拼一段多项式"
-  },
-  "capture": {
-    "trajectory_topic": "/navigation/minco_trajectory",
-    "trajectory_type": "air_ground_nav_interfaces/msg/HybridTrajectory",
-    "goal_topic": "/navigation/goal_pose",
-    "publish_retries": 6,
-    "publish_retry_wait_s": 8,
-    "settle_s": 30,
-    "between_goals_s": 6,
-    "goals": [
-      {
-        "label": "ground",
-        "x": 1.4,
-        "y": -1.7,
-        "z": 0.0,
-        "expect_dimensions": 2,
-        "expect_modes": [
-          0
-        ],
-        "note": "G1 Ground —— 左侧小障碍绕行，期望 2D 地面轨迹"
-      },
-      {
-        "label": "air",
-        "x": 4.7,
-        "y": -1.7,
-        "z": 1.5,
-        "expect_dimensions": 3,
-        "expect_modes": [
-          1
-        ],
-        "note": "A2 Air —— 通用性验证用：与原来的 A1(+1.7) 镜像，航迹角约 −20°（原 +41°）。用来检验 course_then_align 是否依赖特定朝向；同时末段需对齐 goal_yaw(+90°)，跨度约 110°，可检验是否撞 1.0 rad/s 限幅"
-      },
-      {
-        "label": "land",
-        "x": 6.0,
-        "y": -1.7,
-        "z": 0.0,
-        "expect_dimensions": 3,
-        "expect_modes": [
-          1
-        ],
-        "expect_land_at_goal": true,
-        "note": "T4 带速触地 —— 机器人悬停在 air 目标 (4.7,-1.7,1.5)，改发地面目标。落点必须在机器人东侧（goal_yaw=0），且远离 boundary_east(x>=6.9)：触地后还要开 0.5 m 验证地面接管。已测 5.2/5.6/6.0 三个落点均 5/5 通过"
-      }
-    ]
-  },
-  "check": {
-    "tol_pos_m": 0.001,
-    "tol_vel_mps": 0.01,
-    "tol_acc_mps2": 0.05,
-    "tol_time_s": 0.001,
-    "csv_dt_s": 0.02,
-    "expect_ground_fixed_z_m": 0.095,
-    "ground_fixed_z_tol_m": 0.02,
-    "end_speed_tol_mps": 0.02
-  },
-  "bridge": {
-    "_说明": "Stage 3：轨迹 → PX4 指令流。ctrl_hz=50（0.02 s）。10 Hz 下 MINCO 的 C² 连续会被零阶保持成加速度阶梯（实测帧间 |Δa| 最大 0.283 m/s²，等效 jerk 2.83 m/s³），50 Hz 压到 1/5；PX4 只要求 ≥2 Hz",
-    "ctrl_hz": 50.0,
-    "preview_steps": 60,
-    "_preview_说明": "步长由 ctrl_hz 推导（1/ctrl_hz），不再单独配 preview_dt_s —— 双份配置曾导致文案与实际帧间隔不符",
-    "yaw_min_speed_mps": 0.1,
-    "_yaw_说明": "HybridTrajectory 只有 goal_yaw，没有逐时刻航向；航向从速度方向反推，低速时保持上一帧",
-    "px4_v_max_mps": 1.0,
-    "px4_a_max_mps2": 2.0,
-    "yaw_rate_max_rad_s": {
-      "offboard": 1.0,
-      "drive": 0.6
-    },
-    "_yaw_rate_max_说明": "分开给：offboard 是多旋翼；drive 是差速底盘，实测 W_TRUE_MAX=0.6 rad/s（drive_controller 里同值）",
-    "tol_roundtrip_m": 0.02,
-    "type_mask": 2048,
-    "_type_mask_说明": "= 只 ignore yaw_rate(2048)，用 位置+速度+加速度+yaw。⚠️ 不能加 force(512) 位：PX4 mavlink_receiver 见到 (发加速度 && 设了 FORCE_SET 位) 会判为非法并整帧 return，setpoint 全丢（实测 mask=2560 直接掉高 1.09 m）",
-    "align": {
-      "origin": "trajectory_start",
-      "_origin_说明": "起点对齐：轨迹首帧即为 PX4 local NED 原点（接管点）",
-      "yaw_offset_deg": 0.0,
-      "t0_s": 0.0
-    },
-    "yaw_plan": {
-      "air": {
-        "mode": "course_then_align",
-        "course_alpha": 0.25,
-        "align_duration_s": 2.0
-      },
-      "ground": {
-        "mode": "velocity"
-      },
-      "_air_说明": "全程跟航迹角（机头朝前，侧滑≈0），末段 2 s 平滑转到 goal_yaw（落地后车轮要按此方向开走）",
-      "_mode_选项": "course_then_align=跟航迹+末段对齐(推荐) / hold=恒航向(实测侧滑49°) / hold_then_rotate=先保持再转 / velocity=跟航迹不对齐",
-      "_course_alpha_说明": "航迹角一阶低通系数。速度很小时 atan2 全是噪声，低通把 36°→84°→36° 的跳变压成 40°→44°→44°；代价是转弯略滞后",
-      "_align_说明": "末段对齐起点取『进入末段那一刻的已限幅输出』，保证与前一帧连续；实际转速仍受 yaw_rate_max.offboard=1.0 rad/s 兜底"
-    }
-  },
-  "touchdown": {
-    "_说明": "Stage 4：P4 带速触地末段。SRP 空中轨迹终点是悬停(速度0)且末段高度单调上升，所以必须自己生成下降段",
-    "enabled": true,
-    "target_h_speed_mps": 0.36,
-    "_target_h_说明": "P4 验收口径：触地水平速度 0.36 m/s（轮子接手时已有前进动量）",
-    "max_normal_speed_mps": 0.08,
-    "_normal_说明": "P4 验收口径：轮缘法向接近速度 ≤0.08 m/s（轻触地）",
-    "descent_speed_mps": 0.4,
-    "_descent_说明": "下降主体段的峰值下降速度。⚠️ 不能用单段多项式从 vz=0 直接收到 −0.08：那样平均只有 0.04 m/s，降 1.3 m 要 33 s",
-    "ground_height_m": 0.095,
-    "_px4_ground_alt_说明": "PX4 EKF 高度下的站立值。实测解锁前 alt=0.03 m，与 SRP 坐标约定 ground_z=0.095 不是一回事（两者差一个模型原点偏移）",
-    "px4_ground_alt_m": 0.073,
-    "_px4_ground_alt_34deg_说明": "⚠️ 2026-12-05：0.03 是**摆臂 0°（旧流程）**下的值。现在进近前会先把摆臂折到 34°，轮子比桨位低 4.3 cm（model.sdf 几何：0° 轮底 −0.037 / 34° 轮底 −0.0801，相对 base_link），机身整体抬高 → EKF 站立值抬到 ≈0.073。首次跑完请用日志里的实际触地 alt 校正这一项",
-    "land_vz_max_mps": 0.10,
-    "_land_vz_说明": "末段下降速度硬限幅 m/s。⚠️ 2026-12-05 实测：fold_alt=0.65 时折展后车比轨迹高，PX4 在最后 0.3 m 俯冲追高，触地**实测**法向速度 −0.434 m/s（指令 −0.215），判据 ≤0.08 → 超出 5 倍。现直接给垂直速度封顶，不管轨迹要求多少",
-    "land_guard_h_m": 0.30,
-    "_land_guard_说明": "限幅生效的离地高度。给 0 = 关闭",
-    "fold_deg": 34.0,
-    "_fold_说明": "下降过程中把第 9 路摆臂（187 param7=1）折到地面工作角。34° 是实测最优点（纯 pivot 8/8；30°/26° 轮子会悬空）。⚠️ 2026-12-05：改为边降边折、非阻塞",
-    "_fold_说明": "下降过程中把第 9 路摆臂（187 param7=1）折到地面工作角。⚠️ 2026-12-05：不再在最高点悬停时折（那样会在 34° 倾斜推力下白烧 1−cos34°=17%），改为边降边折、非阻塞",
-    "fold_alt_m": 0.65,
-    "_fold_alt_说明": "空中开始折展的离地高度。⚠️ 2026-12-05 实测：0.45 m 失败两次（一次 +5.86 m、一次 −1.36 m，方向不重复 = 失控，现场看到『差点反了然后乱跑』）；机理是折到 34° 后推力轴倾斜 sin34°≈0.56T + 大俯仰力矩，而模块桨阶段是冻结推力开环、PX4 不参与，高度余量不足就会斜着接地。现试 0.65 m（计算下限 ≈0.68 m：折展 0.7 s + 切档行程 1.0 s × 下降率 0.36）",
-    "fold_ramp_s": 0.7,
-    "_fold_ramp_说明": "梯形曲线总时长（非阶跃）。model.sdf 的 JointPositionController 无速率限制，阶跃 0→34° 只要 289 ms（峰值 177 °/s），真机 1:5 涡杆只有 ~86 °/s。fold_ramp_s 直接计入最小折展高度，想折得更低要先压它",
-    "fold_acc_s": 0.25,
-    "_fold_acc_说明": "梯形曲线的单侧加速时间占比（0.25 → 加速 25%、巡航 50%、减速 25%）",
-    "fold_hold_s": 3.5,
-    "_fold_hold_说明": "折完等待时间。折展使四桨倾斜 34°，垂直推力掉 1−cos34°≈17%，PX4 速度环滞后会产生 ≈+0.2 m/s 上升偏置（006 实测悬停折展会爬 ~1 m），必须等它稳住再做悬停自检",
-    "descent_duration_s": 5.6,
-    "cushion_duration_s": 0.8,
-    "cushion_height_m": 0.19,
-    "_cushion_说明": "触地缓冲段的高度行程（vz 由 −0.40 收到 −0.08，两端 az=0）",
-    "horizontal_distance_m": null,
-    "_horizontal_说明": "null = 由速度剖面自动决定（≈0.5·v_handover·T_a + 0.5·(v_handover+0.36)·T_b = 1.87 m）。⚠️ 位移与速度约束必须自洽：给小了 5 次多项式会「先倒退再前进」，实测出现过 x 从 4.700 回退到 4.669、v_h 先掉到 0.002 再爬升。指定值小于自洽值的 95% 会直接报错",
-    "handover_h_speed_mps": 0.54,
-    "switch_lead_s": 1.0,
-    "_switch_说明": "【仅作回退】旧的时间触发：触地前多久发 187 param7=2。⚠️ 2026-12-05：已改用 gear_travel_s 的高度触发，本项只在 gear_travel_s 缺失时生效。保留它是因为轨迹末端高度不可靠（实测出现过『轨迹跑完仍未触地』），按时间切会在半空中把桨切掉 = 自由落体",
-    "gear_travel_s": 1.0,
-    "_gear_travel_说明": "档位舵机行程秒数（= Gazebo 侧 AirGroundMux 的 <mode_travel_s>=1.0）。切档门限改为【高度触发】，与 004/001 一致：gear_h = min(0.60, px4_ground_alt_m + gear_travel_s × 实测下降率)，即『让行程正好在断桨高度结束』。比时间触发鲁棒：无论轨迹停在哪里，门限都是相对地面算的。改 mux 的 mode_travel_s 时这里必须同步",
-    "landing_point": null,
-    "_landing_point_说明": "null = 自包含模式（落点沿末段航向延伸 horizontal_distance_m）；给 [x,y] (ENU) 则切成 P4 语义，落到指定点",
-    "ground_drive_speed": 0.5,
-    "_ground_drive_说明": "触地后验证接管：mc_fwd 行驶 speed x duration。ground_drive 的 driveWheels() 只认 manual_control_setpoint，AUTO.EXTERNAL1 下不发摇杆输入轮子会被锁死（001 里「触地后轮子不转」就是这个原因）",
-    "ground_drive_duration_s": 2.0,
-    "ground_drive_min_speed": 0.15,
-    "_ground_drive_min_说明": "mc_fwd=0.3 → 模块 v_sp=1.2x0.3=0.36 m/s，实测稳态 0.191，比值 0.53 与 002 的 ODOM_SKID=0.521 吻合 —— 差的是地面打滑，不是控制问题。判据按打滑后的物理值定 0.15",
-    "_ground_target_说明": "地面闭环目标 = 落点 + 该 ENU 偏移（向南 1 m）。GD_YAW_GAIN 实为 1.5 rad/s（非 0.15），打滑后 0.675 rad/s = 38.7 deg/s，转 90 度只需 2.3 s，纯跟踪完全够用",
-    "ground_timeout_s": 40.0,
-    "ground_target_offset": [
-      0.0,
-      -1.0
+    "note": "G1 Ground —— 左侧小障碍绕行，期望 2D 地面轨迹"
+   },
+   {
+    "label": "air",
+    "x": 4.7,
+    "y": -1.7,
+    "z": 1.5,
+    "expect_dimensions": 3,
+    "expect_modes": [
+     1
     ],
-    "ground_arrive_m": 0.3,
-    "_ground_w_max_说明": "纯跟踪的偏航率上限。实测死区约在 ctrl_diff≈0.035（归一化差速），对应 w≈1.2 rad/s，所以 w_max 必须给到 1.5 才能穿透；v_cruise 降到 0.15 后纯跟踪增益只有 1.0/rad，alpha 要 86 度才饱和，不会变成开关控制",
-    "ground_psi_tol_deg": 6.0
-  },
-  "scene": {
-    "_说明": "来自 air_ground_navigation/TEST_WORLD.md 的 SDF 描述",
-    "obstacles": [
-      {
-        "name": "地面绕行方块",
-        "x0": 0.45,
-        "x1": 0.85,
-        "y0": -1.05,
-        "y1": -0.55,
-        "z0": 0.0,
-        "z1": 0.6,
-        "_说明": "ground_detour_block，正好压在 START→G1 的直线上（直线过 0.65,-0.79）"
-      },
-      {
-        "name": "地面绕柱方块",
-        "x0": 0.15,
-        "x1": 0.85,
-        "y0": 1.75,
-        "y1": 2.45,
-        "z0": 0.0,
-        "z1": 0.8,
-        "_说明": "ground_slalom_block，在当前任务路径北侧，本轮未经过"
-      },
-      {
-        "name": "中央长墙",
-        "x0": 2.4,
-        "x1": 2.8,
-        "y0": -4.5,
-        "y1": 4.5,
-        "z0": 0.0,
-        "z1": 0.7
-      },
-      {
-        "name": "悬空梁",
-        "x0": 4.0,
-        "x1": 5.6,
-        "y0": -0.25,
-        "y1": 0.25,
-        "z0": 1.4,
-        "z1": 1.9
-      }
+    "note": "A2 Air —— 通用性验证用：与原来的 A1(+1.7) 镜像，航迹角约 −20°（原 +41°）。用来检验 course_then_align 是否依赖特定朝向；同时末段需对齐 goal_yaw(+90°)，跨度约 110°，可检验是否撞 1.0 rad/s 限幅"
+   },
+   {
+    "label": "land",
+    "x": 6.0,
+    "y": -1.7,
+    "z": 0.0,
+    "expect_dimensions": 3,
+    "expect_modes": [
+     1
     ],
-    "bounds": {
-      "x0": -6.0,
-      "x1": 12.0,
-      "y0": -6.0,
-      "y1": 6.0,
-      "z1": 3.4
-    },
-    "test_goals": {
-      "START": [
-        0.0,
-        0.0,
-        0.0
-      ],
-      "G1": [
-        1.4,
-        -1.7,
-        0.0
-      ],
-      "G2": [
-        4.4,
-        -1.5,
-        0.0
-      ],
-      "A1": [
-        4.7,
-        1.7,
-        1.5
-      ],
-      "A2": [
-        4.7,
-        -1.7,
-        1.5
-      ]
-    },
-    "wall_clearance_min_m": 0.1,
-    "_clearance_说明": "轨迹穿越障碍正上方时，与障碍顶面之间至少应留这么多余隙",
-    "_obstacles_说明": "2026-12-05 从 bringup/worlds/hybrid_navigation_test.sdf 逐条核对补全：此前只列了中央长墙与悬空梁，漏了 ground_detour_block —— 它压在 START→G1 直线上，是地面段走 L 形的唯一原因（把路径图误读成「路径诡异」）"
+    "expect_land_at_goal": true,
+    "note": "T4 带速触地 —— 机器人悬停在 air 目标 (4.7,-1.7,1.5)，改发地面目标。落点必须在机器人东侧（goal_yaw=0），且远离 boundary_east(x>=6.9)：触地后还要开 0.5 m 验证地面接管。已测 5.2/5.6/6.0 三个落点均 5/5 通过"
+   }
+  ]
+ },
+ "check": {
+  "tol_pos_m": 0.001,
+  "tol_vel_mps": 0.01,
+  "tol_acc_mps2": 0.05,
+  "tol_time_s": 0.001,
+  "csv_dt_s": 0.02,
+  "expect_ground_fixed_z_m": 0.095,
+  "ground_fixed_z_tol_m": 0.02,
+  "end_speed_tol_mps": 0.02
+ },
+ "bridge": {
+  "_说明": "Stage 3：轨迹 → PX4 指令流。ctrl_hz=50（0.02 s）。10 Hz 下 MINCO 的 C² 连续会被零阶保持成加速度阶梯（实测帧间 |Δa| 最大 0.283 m/s²，等效 jerk 2.83 m/s³），50 Hz 压到 1/5；PX4 只要求 ≥2 Hz",
+  "ctrl_hz": 50.0,
+  "preview_steps": 60,
+  "_preview_说明": "步长由 ctrl_hz 推导（1/ctrl_hz），不再单独配 preview_dt_s —— 双份配置曾导致文案与实际帧间隔不符",
+  "yaw_min_speed_mps": 0.1,
+  "_yaw_说明": "HybridTrajectory 只有 goal_yaw，没有逐时刻航向；航向从速度方向反推，低速时保持上一帧",
+  "px4_v_max_mps": 1.0,
+  "px4_a_max_mps2": 2.0,
+  "yaw_rate_max_rad_s": {
+   "offboard": 2.0,
+   "drive": 0.6
   },
-  "plot": {
-    "dpi": 130,
-    "cjk_fonts": [
-      "Noto Sans CJK SC",
-      "Noto Sans CJK HK",
-      "Noto Sans CJK JP",
-      "WenQuanYi Zen Hei",
-      "Droid Sans Fallback",
-      "AR PL UMing CN",
-      "DejaVu Sans"
-    ]
+  "_yaw_rate_max_说明": "分开给：offboard 是多旋翼；drive 是差速底盘，实测 W_TRUE_MAX=0.6 rad/s（drive_controller 里同值）",
+  "tol_roundtrip_m": 0.02,
+  "type_mask": 2048,
+  "_type_mask_说明": "= 只 ignore yaw_rate(2048)，用 位置+速度+加速度+yaw。⚠️ 不能加 force(512) 位：PX4 mavlink_receiver 见到 (发加速度 && 设了 FORCE_SET 位) 会判为非法并整帧 return，setpoint 全丢（实测 mask=2560 直接掉高 1.09 m）",
+  "align": {
+   "origin": "trajectory_start",
+   "_origin_说明": "起点对齐：轨迹首帧即为 PX4 local NED 原点（接管点）",
+   "yaw_offset_deg": 0.0,
+   "t0_s": 0.0
   },
-  "track": {
-    "_说明": "Stage 3b：PX4 SITL 实机跟踪。判据阈值先给宽一点，跑通后再收紧。",
-    "port": 18570,
-    "local": 14563,
-    "sitl_cwd": "../..",
-    "wait_ready_s": 90,
-    "takeoff_alt_m": 1.0,
-    "_rate_hz_说明": "50 Hz = 与 bridge.ctrl_hz 一致，避免发送时抽稀掉一半帧",
-    "rate_hz": 50.0,
-    "err_abort_m": 1.0,
-    "abort_persist_s": 1.5,
-    "max_duration_s": 0,
-    "pass_err_h_rms_m": 0.2,
-    "pass_err_h_max_m": 0.4,
-    "pass_err_v_rms_m": 0.15,
-    "_判据_说明": "水平/垂直误差先按 P3 实测的落点精度量级（0.06~0.20 m）给；跑通后再按需收紧",
-    "pre_hover_s": 3.0,
-    "pre_hover_tol_m": 0.2,
-    "_pre_hover_说明": "切 Offboard 后先零速度悬停，判能否保高。保不住就说明问题在推力/构型，与跟踪无关",
-    "type_mask": 2048,
-    "_type_mask_说明": "2048=位置+速度+加速度+yaw（正确掩码，实测水平 RMS 0.039 m）；3008=位置+速度+yaw（无前馈，RMS 0.071 m）；2560=❌非法组合会掉高；1991=速度+yaw_rate（P3 已验证）"
+  "yaw_plan": {
+   "air": {
+    "mode": "course_then_align",
+    "course_alpha": 0.25,
+    "align_duration_s": 2.0
+   },
+   "ground": {
+    "mode": "velocity"
+   },
+   "_air_说明": "全程跟航迹角（机头朝前，侧滑≈0），末段 2 s 平滑转到 goal_yaw（落地后车轮要按此方向开走）",
+   "_mode_选项": "course_then_align=跟航迹+末段对齐(推荐) / hold=恒航向(实测侧滑49°) / hold_then_rotate=先保持再转 / velocity=跟航迹不对齐",
+   "_course_alpha_说明": "航迹角一阶低通系数。速度很小时 atan2 全是噪声，低通把 36°→84°→36° 的跳变压成 40°→44°→44°；代价是转弯略滞后",
+   "_align_说明": "末段对齐起点取『进入末段那一刻的已限幅输出』，保证与前一帧连续；实际转速仍受 yaw_rate_max.offboard=1.0 rad/s 兜底"
   }
+ },
+ "touchdown": {
+  "_说明": "Stage 4：P4 带速触地末段。SRP 空中轨迹终点是悬停(速度0)且末段高度单调上升，所以必须自己生成下降段",
+  "enabled": true,
+  "target_h_speed_mps": 0.36,
+  "_target_h_说明": "P4 验收口径：触地水平速度 0.36 m/s（轮子接手时已有前进动量）",
+  "max_normal_speed_mps": 0.08,
+  "_normal_说明": "P4 验收口径：轮缘法向接近速度 ≤0.08 m/s（轻触地）",
+  "descent_speed_mps": 0.4,
+  "_descent_说明": "下降主体段的峰值下降速度。⚠️ 不能用单段多项式从 vz=0 直接收到 −0.08：那样平均只有 0.04 m/s，降 1.3 m 要 33 s",
+  "ground_height_m": 0.095,
+  "_px4_ground_alt_说明": "PX4 EKF 高度下的站立值。实测解锁前 alt=0.03 m，与 SRP 坐标约定 ground_z=0.095 不是一回事（两者差一个模型原点偏移）",
+  "px4_ground_alt_m": 0.073,
+  "_px4_ground_alt_34deg_说明": "⚠️ 2026-12-05：0.03 是**摆臂 0°（旧流程）**下的值。现在进近前会先把摆臂折到 34°，轮子比桨位低 4.3 cm（model.sdf 几何：0° 轮底 −0.037 / 34° 轮底 −0.0801，相对 base_link），机身整体抬高 → EKF 站立值抬到 ≈0.073。首次跑完请用日志里的实际触地 alt 校正这一项",
+  "land_vz_max_mps": 0.1,
+  "_land_vz_说明": "末段下降速度硬限幅 m/s。⚠️ 2026-12-05 实测：fold_alt=0.65 时折展后车比轨迹高，PX4 在最后 0.3 m 俯冲追高，触地**实测**法向速度 −0.434 m/s（指令 −0.215），判据 ≤0.08 → 超出 5 倍。现直接给垂直速度封顶，不管轨迹要求多少",
+  "land_guard_h_m": 0.3,
+  "_land_guard_说明": "限幅生效的离地高度。给 0 = 关闭",
+  "fold_deg": 34.0,
+  "_fold_说明": "下降过程中把第 9 路摆臂（187 param7=1）折到地面工作角。⚠️ 2026-12-05：不再在最高点悬停时折（那样会在 34° 倾斜推力下白烧 1−cos34°=17%），改为边降边折、非阻塞",
+  "fold_alt_m": 0.65,
+  "_fold_alt_说明": "空中开始折展的离地高度。⚠️ 2026-12-05 实测：0.45 m 失败两次（一次 +5.86 m、一次 −1.36 m，方向不重复 = 失控，现场看到『差点反了然后乱跑』）；机理是折到 34° 后推力轴倾斜 sin34°≈0.56T + 大俯仰力矩，而模块桨阶段是冻结推力开环、PX4 不参与，高度余量不足就会斜着接地。现试 0.65 m（计算下限 ≈0.68 m：折展 0.7 s + 切档行程 1.0 s × 下降率 0.36）",
+  "fold_ramp_s": 0.7,
+  "_fold_ramp_说明": "梯形曲线总时长（非阶跃）。model.sdf 的 JointPositionController 无速率限制，阶跃 0→34° 只要 289 ms（峰值 177 °/s），真机 1:5 涡杆只有 ~86 °/s。fold_ramp_s 直接计入最小折展高度，想折得更低要先压它",
+  "fold_acc_s": 0.25,
+  "_fold_acc_说明": "梯形曲线的单侧加速时间占比（0.25 → 加速 25%、巡航 50%、减速 25%）",
+  "fold_hold_s": 3.5,
+  "_fold_hold_说明": "折完等待时间。折展使四桨倾斜 34°，垂直推力掉 1−cos34°≈17%，PX4 速度环滞后会产生 ≈+0.2 m/s 上升偏置（006 实测悬停折展会爬 ~1 m），必须等它稳住再做悬停自检",
+  "descent_duration_s": 5.6,
+  "cushion_duration_s": 0.8,
+  "cushion_height_m": 0.19,
+  "_cushion_说明": "触地缓冲段的高度行程（vz 由 −0.40 收到 −0.08，两端 az=0）",
+  "horizontal_distance_m": null,
+  "_horizontal_说明": "null = 由速度剖面自动决定（≈0.5·v_handover·T_a + 0.5·(v_handover+0.36)·T_b = 1.87 m）。⚠️ 位移与速度约束必须自洽：给小了 5 次多项式会「先倒退再前进」，实测出现过 x 从 4.700 回退到 4.669、v_h 先掉到 0.002 再爬升。指定值小于自洽值的 95% 会直接报错",
+  "handover_h_speed_mps": 0.54,
+  "switch_lead_s": 1.0,
+  "_switch_说明": "【仅作回退】旧的时间触发：触地前多久发 187 param7=2。⚠️ 2026-12-05：已改用 gear_travel_s 的高度触发，本项只在 gear_travel_s 缺失时生效。保留它是因为轨迹末端高度不可靠（实测出现过『轨迹跑完仍未触地』），按时间切会在半空中把桨切掉 = 自由落体",
+  "gear_travel_s": 1.0,
+  "_gear_travel_说明": "档位舵机行程秒数（= Gazebo 侧 AirGroundMux 的 <mode_travel_s>=1.0）。切档门限改为【高度触发】，与 004/001 一致：gear_h = min(0.60, px4_ground_alt_m + gear_travel_s × 实测下降率)，即『让行程正好在断桨高度结束』。比时间触发鲁棒：无论轨迹停在哪里，门限都是相对地面算的。改 mux 的 mode_travel_s 时这里必须同步",
+  "landing_point": null,
+  "_landing_point_说明": "null = 自包含模式（落点沿末段航向延伸 horizontal_distance_m）；给 [x,y] (ENU) 则切成 P4 语义，落到指定点",
+  "ground_drive_speed": 0.5,
+  "_ground_drive_说明": "触地后验证接管：mc_fwd 行驶 speed x duration。ground_drive 的 driveWheels() 只认 manual_control_setpoint，AUTO.EXTERNAL1 下不发摇杆输入轮子会被锁死（001 里「触地后轮子不转」就是这个原因）",
+  "ground_drive_duration_s": 2.0,
+  "ground_drive_min_speed": 0.15,
+  "_ground_drive_min_说明": "mc_fwd=0.3 → 模块 v_sp=1.2x0.3=0.36 m/s，实测稳态 0.191，比值 0.53 与 002 的 ODOM_SKID=0.521 吻合 —— 差的是地面打滑，不是控制问题。判据按打滑后的物理值定 0.15",
+  "_ground_target_说明": "地面闭环目标 = 落点 + 该 ENU 偏移（向南 1 m）。GD_YAW_GAIN 实为 1.5 rad/s（非 0.15），打滑后 0.675 rad/s = 38.7 deg/s，转 90 度只需 2.3 s，纯跟踪完全够用",
+  "ground_timeout_s": 40.0,
+  "ground_target_offset": [
+   0.0,
+   -1.0
+  ],
+  "ground_arrive_m": 0.3,
+  "_ground_w_max_说明": "纯跟踪的偏航率上限。实测死区约在 ctrl_diff≈0.035（归一化差速），对应 w≈1.2 rad/s，所以 w_max 必须给到 1.5 才能穿透；v_cruise 降到 0.15 后纯跟踪增益只有 1.0/rad，alpha 要 86 度才饱和，不会变成开关控制",
+  "ground_psi_tol_deg": 6.0
+ },
+ "scene": {
+  "_说明": "来自 air_ground_navigation/TEST_WORLD.md 的 SDF 描述",
+  "obstacles": [
+   {
+    "name": "地面绕行方块",
+    "x0": 0.45,
+    "x1": 0.85,
+    "y0": -1.05,
+    "y1": -0.55,
+    "z0": 0.0,
+    "z1": 0.6,
+    "_说明": "ground_detour_block，正好压在 START→G1 的直线上（直线过 0.65,-0.79）"
+   },
+   {
+    "name": "地面绕柱方块",
+    "x0": 0.15,
+    "x1": 0.85,
+    "y0": 1.75,
+    "y1": 2.45,
+    "z0": 0.0,
+    "z1": 0.8,
+    "_说明": "ground_slalom_block，在当前任务路径北侧，本轮未经过"
+   },
+   {
+    "name": "中央长墙",
+    "x0": 2.4,
+    "x1": 2.8,
+    "y0": -4.5,
+    "y1": 4.5,
+    "z0": 0.0,
+    "z1": 0.7
+   },
+   {
+    "name": "悬空梁",
+    "x0": 4.0,
+    "x1": 5.6,
+    "y0": -0.25,
+    "y1": 0.25,
+    "z0": 1.4,
+    "z1": 1.9
+   }
+  ],
+  "bounds": {
+   "x0": -6.0,
+   "x1": 12.0,
+   "y0": -6.0,
+   "y1": 6.0,
+   "z1": 3.4
+  },
+  "test_goals": {
+   "START": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "G1": [
+    1.4,
+    -1.7,
+    0.0
+   ],
+   "G2": [
+    4.4,
+    -1.5,
+    0.0
+   ],
+   "A1": [
+    4.7,
+    1.7,
+    1.5
+   ],
+   "A2": [
+    4.7,
+    -1.7,
+    1.5
+   ]
+  },
+  "wall_clearance_min_m": 0.1,
+  "_clearance_说明": "轨迹穿越障碍正上方时，与障碍顶面之间至少应留这么多余隙",
+  "_obstacles_说明": "2026-12-05 从 bringup/worlds/hybrid_navigation_test.sdf 逐条核对补全：此前只列了中央长墙与悬空梁，漏了 ground_detour_block —— 它压在 START→G1 直线上，是地面段走 L 形的唯一原因（把路径图误读成「路径诡异」）"
+ },
+ "plot": {
+  "dpi": 130,
+  "cjk_fonts": [
+   "Noto Sans CJK SC",
+   "Noto Sans CJK HK",
+   "Noto Sans CJK JP",
+   "WenQuanYi Zen Hei",
+   "Droid Sans Fallback",
+   "AR PL UMing CN",
+   "DejaVu Sans"
+  ]
+ },
+ "track": {
+  "_说明": "Stage 3b：PX4 SITL 实机跟踪。判据阈值先给宽一点，跑通后再收紧。",
+  "port": 18570,
+  "local": 14563,
+  "sitl_cwd": "../..",
+  "wait_ready_s": 90,
+  "takeoff_alt_m": 1.0,
+  "_rate_hz_说明": "50 Hz = 与 bridge.ctrl_hz 一致，避免发送时抽稀掉一半帧",
+  "rate_hz": 50.0,
+  "err_abort_m": 1.0,
+  "abort_persist_s": 1.5,
+  "max_duration_s": 0,
+  "pass_err_h_rms_m": 0.2,
+  "pass_err_h_max_m": 0.4,
+  "pass_err_v_rms_m": 0.15,
+  "_判据_说明": "水平/垂直误差先按 P3 实测的落点精度量级（0.06~0.20 m）给；跑通后再按需收紧",
+  "pre_hover_s": 3.0,
+  "pre_hover_tol_m": 0.2,
+  "_pre_hover_说明": "切 Offboard 后先零速度悬停，判能否保高。保不住就说明问题在推力/构型，与跟踪无关",
+  "type_mask": 2048,
+  "_type_mask_说明": "2048=位置+速度+加速度+yaw（正确掩码，实测水平 RMS 0.039 m）；3008=位置+速度+yaw（无前馈，RMS 0.071 m）；2560=❌非法组合会掉高；1991=速度+yaw_rate（P3 已验证）"
+ }
 }

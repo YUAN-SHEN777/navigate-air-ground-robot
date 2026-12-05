@@ -104,37 +104,88 @@
       <link name="link">
         <collision name="collision"><geometry><box><size>0.2 12.2 3.4</size></box></geometry></collision>
         <visual name="visual"><geometry><box><size>0.2 12.2 3.4</size></box></geometry>
-          <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
+          <transparency>0.0</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
     <model name="boundary_east">
-      <static>true</static><pose>12 0 1.7 0 0 0</pose>
+      <static>true</static><pose>20 0 1.7 0 0 0</pose>
       <link name="link">
         <collision name="collision"><geometry><box><size>0.2 12.2 3.4</size></box></geometry></collision>
         <visual name="visual"><geometry><box><size>0.2 12.2 3.4</size></box></geometry>
-          <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
+          <transparency>0.0</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
     <model name="boundary_north">
-      <static>true</static><pose>3 6 1.7 0 0 0</pose>
+      <static>true</static><pose>7 6 1.7 0 0 0</pose>
       <link name="link">
-        <collision name="collision"><geometry><box><size>18.2 0.2 3.4</size></box></geometry></collision>
-        <visual name="visual"><geometry><box><size>18.2 0.2 3.4</size></box></geometry>
-          <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
+        <collision name="collision"><geometry><box><size>26.2 0.2 3.4</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>26.2 0.2 3.4</size></box></geometry>
+          <transparency>0.0</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
     <model name="boundary_south">
-      <static>true</static><pose>3 -6 1.7 0 0 0</pose>
+      <static>true</static><pose>7 -6 1.7 0 0 0</pose>
       <link name="link">
-        <collision name="collision"><geometry><box><size>18.2 0.2 3.4</size></box></geometry></collision>
-        <visual name="visual"><geometry><box><size>18.2 0.2 3.4</size></box></geometry>
-          <transparency>0.65</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
+        <collision name="collision"><geometry><box><size>26.2 0.2 3.4</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>26.2 0.2 3.4</size></box></geometry>
+          <transparency>0.0</transparency><material><diffuse>0.45 0.5 0.6 1</diffuse></material>
         </visual>
       </link>
     </model>
+    <!-- ===== 长直道：验证地面直线提速（2026-12-06）=====
+         迷宫通道只有 1.8 m 宽，90° 弯可用半径 ≤0.62 m ⇒ 弯道 v ≤0.33 m/s，
+         每 1.8~2.5 m 一个弯，MINCO 平均只能给 0.49 m/s。
+         这条 7 m 纯直线才能验证 ground_speed=1.3 m/s 是否可达。
+           直道：x∈[11.6, 18.6]  y∈[1.2, 3.8]（净宽 2.6 m ≈ 5 个车身）
+           中心 y=2.5 与迷宫出口 (11.4, 2.5) 对齐
+         东边界相应从 x=12 扩到 x=20。 -->
+    <model name="straight_lane_south">
+      <static>true</static><pose>15.1 1.1 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>7.0 0.2 3.6</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>7.0 0.2 3.6</size></box></geometry>
+          <transparency>0.0</transparency><material><diffuse>0.85 0.65 0.3 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="straight_lane_north">
+      <static>true</static><pose>15.1 3.9 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>7.0 0.2 3.6</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>7.0 0.2 3.6</size></box></geometry>
+          <transparency>0.0</transparency><material><diffuse>0.85 0.65 0.3 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="straight_lane_end">
+      <static>true</static><pose>18.7 2.5 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>0.2 2.8 3.6</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>0.2 2.8 3.6</size></box></geometry>
+          <transparency>0.0</transparency><material><diffuse>0.85 0.65 0.3 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ===== 天花板：强制地面行驶（2026-12-06）=====
+         墙加高到 3.6 m 只挡住「从墙顶越过」，通道敞开向上 ⇒ SRP 的 3D A*
+         规划出「沿通道在 1.5 m 高度飞」。实测三次全失败：转弯时姿态/高度
+         强耦合（冲高 0.8 m）、偏航 259°/s 超 PX4 上限、13 s 就砸地。
+         盖板底面 0.45 m ⇒ 机身中心最高 0.15 m，只剩 0.085~0.15 一条缝，
+         能贴地站住但飞不起来。 -->
+    <model name="maze_ceiling">
+      <static>true</static><pose>13.4 0.0 2.300 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>13.0 11.8 3.40</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>13.0 11.8 3.40</size></box></geometry>
+          <transparency>0.0</transparency><material><diffuse>0.35 0.55 0.75 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
     <model name="ground_detour_block">
       <static>true</static><pose>0.65 -0.8 0.3 0 0 0</pose>
       <link name="link">
@@ -168,6 +219,49 @@
         <collision name="collision"><geometry><box><size>1.6 0.5 0.5</size></box></geometry></collision>
         <visual name="visual"><geometry><box><size>1.6 0.5 0.5</size></box></geometry>
           <material><ambient>0.2 0.35 0.9 1</ambient><diffuse>0.2 0.35 0.9 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ===== S 形迷宫（触地后的地面导航用）=====
+         落点 ENU=(6.00, −1.70)，其东侧 x∈[6.5,11] 原本是空地。
+         三面竖墙缺口交错，形成 S 形通道：
+             A(x=7.5)  拦 y∈[−6,0]  → 缺口在北 (y>0)
+             B(x=9.3)  拦 y∈[0, 6]  → 缺口在南 (y<0)
+             C(x=11.0) 拦 y∈[−6,0]  → 缺口在北 (y>0)
+         高度只做 0.8 m：车高约 0.3 m，够挡；也不影响 x<6.5 的降落走廊
+         （轨迹落点 x=6.00，走廊检查的采样点全部 < 6.05）。
+         ⚠️ 墙距 B−A=1.8 m、C−B=1.7 m，不能更窄：车的转弯半径
+            R = v/ω_max = 0.20/0.52 ≈ 0.38 m，加上纯跟踪滞后，
+            实际外扫比轨迹大 ~0.5 m。2026-12-05 实测：0.6 m 倒角
+            时车在第二个拐角就擦了 B 墙。 -->
+    <model name="maze_wall_a">
+      <static>true</static><pose>7.5 -3.0 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>0.2 6.0 3.6</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>0.2 6.0 3.6</size></box></geometry>
+          <transparency>0.0</transparency>
+          <material><ambient>0.55 0.35 0.75 1</ambient><diffuse>0.55 0.35 0.75 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="maze_wall_b">
+      <static>true</static><pose>9.3 3.0 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>0.2 6.0 3.6</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>0.2 6.0 3.6</size></box></geometry>
+          <transparency>0.0</transparency>
+          <material><ambient>0.55 0.35 0.75 1</ambient><diffuse>0.55 0.35 0.75 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="maze_wall_c">
+      <static>true</static><pose>11.0 -3.0 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>0.2 6.0 3.6</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>0.2 6.0 3.6</size></box></geometry>
+          <transparency>0.0</transparency>
+          <material><ambient>0.55 0.35 0.75 1</ambient><diffuse>0.55 0.35 0.75 1</diffuse></material>
         </visual>
       </link>
     </model>
