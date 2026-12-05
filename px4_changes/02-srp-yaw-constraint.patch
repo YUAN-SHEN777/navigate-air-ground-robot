@@ -1,0 +1,228 @@
+diff --git a/air_ground_navigation/navigation/config/navigation.yaml b/air_ground_navigation/navigation/config/navigation.yaml
+index 71f4e91..ea4fad2 100644
+--- a/air_ground_navigation/navigation/config/navigation.yaml
++++ b/air_ground_navigation/navigation/config/navigation.yaml
+@@ -22,21 +22,31 @@ planner_server:
+     HybridAstar:
+       plugin: air_ground_navigation::HybridAstarPlanner
+       search_resolution: 0.2
+-      planning_clearance: 0.12  # Tracking margin in addition to the actual robot envelope.
+-      seed_clearance: 0.08  # Additional A* margin consumed by MINCO smoothing.
++      planning_clearance: 0.04
++      seed_clearance: 0.02
+       direction_limit: 1.4  # radians, approximately 80 degrees.
+       direction_lookahead: 1.0
+       detour_ratio: 1.8
+-      takeoff_height: 0.6
+-      search_timeout: 2.0
+-      max_expansions: 60000
+-      ground_speed: 0.6
+-      air_speed: 0.5
+-      max_acceleration: 0.8
+-      knot_spacing: 0.5
++      takeoff_height: 0.12
++      search_timeout: 120.0
++      max_expansions: 400000
++      ground_speed: 2.5
++      air_speed: 1.5
++      max_acceleration: 1.2
++      air_max_yaw_rate: 3.49  # PX4 MC_YAWRATE_MAX 默认 200 deg/s，空中段也必须约束
++      ground_max_yaw_rate: 0.5  # 差速底盘实测上限：34° 摆臂下 pivot 0.526 rad/s
++                                # （30.2 °/s，2026-12-05 turn_slow_sweep 实测）。
++                                # 取 0.5 留余量；0.6 会让拐角超出能力 14% → 切弯 0.13 m
++      knot_spacing: 0.35
+       tube_radius: 0.1
+       max_iterations: 100
+       map_timeout: 2.0
++      # 带速触地：目标落在地面时给 MINCO 一个非零终端速度（沿 goal_yaw 前进、
++      # 向下轻触）。runway 是最后进近段留出的水平行程，必须 ≥ 加速所需的距离。
++      # touchdown_h_speed: 0.0 即退回「悬停到点」的原始行为。
++      touchdown_h_speed: 0.0
++      touchdown_v_speed: 0.08
++      touchdown_runway: 1.5
+ controller_server:
+   ros__parameters:
+     use_sim_time: true
+@@ -63,9 +73,9 @@ controller_server:
+       horizon: 20
+       prediction_dt: 0.1
+       iterations: 100
+-      ground_speed: 0.6
+-      air_speed: 0.5
+-      max_acceleration: 0.8
++      ground_speed: 2.5
++      air_speed: 1.5
++      max_acceleration: 1.2
+       velocity_response_time: 0.15  # Reserve braking distance for the smooth flight actuator.
+       max_yaw_rate: 1.0
+       yaw_acceleration: 1.5
+diff --git a/air_ground_navigation/navigation/config/rog_map.yaml b/air_ground_navigation/navigation/config/rog_map.yaml
+index 5020e3e..b02ce72 100644
+--- a/air_ground_navigation/navigation/config/rog_map.yaml
++++ b/air_ground_navigation/navigation/config/rog_map.yaml
+@@ -2,9 +2,9 @@ rog_map:
+   resolution: 0.1
+   inflation_resolution: 0.1
+   inflation_step: 0  # Robot volume is checked explicitly; do not inflate the floor.
+-  map_size: [16.0, 16.0, 6.0]
++  map_size: [40.0, 26.0, 8.0]
+   map_sliding: {enable: true, threshold: 0.5}
+-  fix_map_origin: [0.0, 0.0, 1.0]
++  fix_map_origin: [-5.0, -5.0, -1.0]
+   load_pcd_en: false
+   frontier_extraction_en: false
+   unk_inflation_en: false
+@@ -19,7 +19,7 @@ rog_map:
+     frame_id: odom
+     time_rate: 1.0
+     frame_rate: 0
+-    range: [12.0, 12.0, 6.0]
++    range: [18.0, 18.0, 8.0]
+   raycasting:
+     enable: true
+     batch_update_size: 1
+@@ -31,7 +31,7 @@ rog_map:
+     p_occ: 0.7
+     p_free: 0.3
+     ray_range: [0.3, 8.0]
+-    local_update_box: [16.0, 16.0, 6.0]
++    local_update_box: [26.0, 26.0, 8.0]
+   virtual_ground_height: -1.0
+   virtual_ceil_height: 5.0
+   esdf: {enable: false, resolution: 0.2, local_update_box: [12.0, 12.0, 4.0]}
+diff --git a/air_ground_navigation/navigation/src/optimizer.cpp b/air_ground_navigation/navigation/src/optimizer.cpp
+index 5e626d6..1c773ef 100644
+--- a/air_ground_navigation/navigation/src/optimizer.cpp
++++ b/air_ground_navigation/navigation/src/optimizer.cpp
+@@ -76,6 +76,36 @@ struct Problem {
+           if (violation>0) {local+=2000*violation*violation; grad=8000*violation*v;}
+         };
+         bound(vel,p.settings.max_speed,gv); bound(acc,p.settings.max_acceleration,ga);
++        // 转向可行性约束（仅地面段）。多旋翼是全向飞行器，航向与位移解耦，
++        // 空中运动学里没有 ω = |v|·κ 这个关系，所以这里按 p.mode 跳过空中。
++        // 约束量 ω = |v × a| / |v|² 正是“航向跟随路径切向时需要的偏航角速度”，
++        // 与整流后的差速底盘能力直接可比（实测 W_TRUE_MAX = 0.6 rad/s）。
++        // 2026-12-06：原来这里写死 p.mode==Mode::Ground，导致空中段
++        // （Mode::Air）**完全不受 ω 约束**。实测 MINCO 会规划出
++        // ω=4.53 rad/s（259°/s）的急转，而 PX4 的 MC_YAWRATE_MAX 只有
++        // 200°/s ⇒ 姿态跟不上，位置误差从 0.04 m 恶化到 0.83 m；
++        // 且急转需大倾角、垂直推力损失，高度冲高 0.62 m，17.3 s 的轨迹
++        // 11 s 就砸地。改为：只要上限 > 0 就约束，上限值本身已由
++        // plugins.cpp 按 route.mode 选成 ground(0.5) / air(3.49)。
++        if (p.settings.max_yaw_rate>0.0) {
++          const double s2=vel.x()*vel.x()+vel.y()*vel.y();
++          if (s2>1e-8) {
++            const double cross=vel.x()*acc.y()-vel.y()*acc.x();
++            const double omega=std::abs(cross)/s2;
++            const double viol=omega-p.settings.max_yaw_rate;
++            if (viol>0.0) {
++              local+=2000.0*viol*viol;
++              const double sgn=cross>=0.0 ? 1.0 : -1.0;
++              const double dP=4000.0*viol;
++              // dω/dvx = sgn·ay/s² − 2ω·vx/s² ;  dω/dvy = −sgn·ax/s² − 2ω·vy/s²
++              gv.x()+=dP*(sgn*acc.y()/s2-2.0*omega*vel.x()/s2);
++              gv.y()+=dP*(-sgn*acc.x()/s2-2.0*omega*vel.y()/s2);
++              // dω/dax = −sgn·vy/s² ;  dω/day = sgn·vx/s²
++              ga.x()+=dP*(-sgn*vel.y()/s2);
++              ga.y()+=dP*(sgn*vel.x()/s2);
++            }
++          }
++        }
+         const double weight=(j==0 || j==samples ? 0.5:1.0)/samples;
+         cost+=local*weight*p.times[i];
+         gc.block<6,3>(6*i,0)+=weight*p.times[i]*(b*gp.transpose()+bv*gv.transpose()+ba*ga.transpose());
+@@ -124,7 +154,10 @@ Trajectory optimizeMinco(const SearchResult & route, const OptimizerSettings & s
+   // The real velocity servo can slightly overshoot its requested speed. Keep
+   // the measured boundary velocity (never fake/clamp it), permit that boundary
+   // in hard validation, and continue penalizing speeds above the nominal cap.
+-  const double boundary_speed=std::max(settings.max_speed,initial_velocity.norm());
++  // ⚠️ 终端速度也要计入边界速度：带速触地时 |v_T| 可能超过 max_speed（那是有意的），
++  //    若不计入，下面的硬验证会把这条合法轨迹判成超速而丢弃。
++  const double boundary_speed=std::max({settings.max_speed,initial_velocity.norm(),
++                                        settings.final_velocity.norm()});
+   std::string failure="no valid candidate";
+   // Retry with denser knots when a curved MINCO trajectory leaves free space.
+   for (int attempt=0; attempt<3; ++attempt) {
+@@ -141,6 +174,12 @@ Trajectory optimizeMinco(const SearchResult & route, const OptimizerSettings & s
+     Eigen::Matrix3d head=Eigen::Matrix3d::Zero(), tail=head;
+     head.col(0)=p.knots.front(); tail.col(0)=p.knots.back(); head.col(1)=initial_velocity;
+     if (p.dims==2) {head(2,1)=0;}
++    // 终端速度：默认 0 = 悬停到点；非零 = 带速触地（方向由调用方按 goal_yaw 给）。
++    // MINCO_S3NU::setConditions 里 tailPV 的每一列就是 (p, v, a)，改 v 列即可。
++    // 注意时间缩放（p.times *= factor）会重新调用 setParameters，而 setConditions
++    // 保存的 tailPVA 不变，所以缩放不会破坏终端速度，只会拉长耗时。
++    tail.col(1)=settings.final_velocity.head<3>();
++    if (p.dims==2) {tail(2,1)=0;}
+     p.minco.setConditions(head,tail,p.n);
+     Eigen::VectorXd x((p.n-1)*p.dims+p.n);
+     for (int i=0; i<p.n-1; ++i) {x.segment(i*p.dims,p.dims)=p.knots[i+1].head(p.dims);}
+diff --git a/air_ground_navigation/navigation/src/plugins.cpp b/air_ground_navigation/navigation/src/plugins.cpp
+index 8b891df..4954a9e 100644
+--- a/air_ground_navigation/navigation/src/plugins.cpp
++++ b/air_ground_navigation/navigation/src/plugins.cpp
+@@ -54,9 +54,31 @@ public:
+     settings_.max_expansions=parameter(node_,name+".max_expansions",60000);
+     ground_speed_=parameter(node_,name+".ground_speed",0.6); air_speed_=parameter(node_,name+".air_speed",0.5);
+     optimization_.max_acceleration=parameter(node_,name+".max_acceleration",0.8);
++    // 地面转向能力：0 表示不约束。空中段强制关掉（全向飞行器不需要）。
++    ground_max_yaw_rate_=parameter(node_,name+".ground_max_yaw_rate",0.0);
++    // 2026-12-06：空中段的偏航角速度上限。原来空中直接给 0.0（=不约束），
++    // MINCO 于是规划出 ω=4.53 rad/s（259°/s）的急转，而 PX4 的
++    // MC_YAWRATE_MAX 默认只有 200°/s ⇒ 姿态跟不上、位置漂 0.83 m、
++    // 更严重的是急转需要大倾角、垂直推力损失导致高度冲了 0.62 m。
++    // 取 PX4 默认上限 3.49 rad/s，让 MINCO 在转弯处自己降速。
++    air_max_yaw_rate_=parameter(node_,name+".air_max_yaw_rate",3.49);
+     optimization_.knot_spacing=parameter(node_,name+".knot_spacing",0.5);
+     optimization_.tube_radius=parameter(node_,name+".tube_radius",0.1);
+     optimization_.max_iterations=parameter(node_,name+".max_iterations",100);
++    // 带速触地：目标落在地面时，给 MINCO 一个非零终端速度（沿 goal_yaw 前进、
++    // 向下轻触）。0 = 关闭，退回「悬停到点」的原始 SRP 行为。
++    touchdown_h_speed_=parameter(node_,name+".touchdown_h_speed",0.0);
++    touchdown_v_speed_=parameter(node_,name+".touchdown_v_speed",0.08);
++    if (!std::isfinite(touchdown_h_speed_) || touchdown_h_speed_<0 ||
++        !std::isfinite(touchdown_v_speed_) || touchdown_v_speed_<0) {
++      throw std::runtime_error("touchdown speeds must be non-negative");
++    }
++    // 传给 planHybrid：决定是否为带速触地拉出进近跑道
++    settings_.touchdown_h_speed=touchdown_h_speed_;
++    settings_.touchdown_runway=parameter(node_,name+".touchdown_runway",1.5);
++    if (!std::isfinite(settings_.touchdown_runway) || settings_.touchdown_runway<0) {
++      throw std::runtime_error("touchdown_runway must be non-negative");
++    }
+     map_timeout_=parameter(node_,name+".map_timeout",2.0);
+     if (settings_.resolution<=0 || settings_.takeoff_height<=settings_.ground_z || ground_speed_<=0 || air_speed_<=0) {
+       throw std::runtime_error("invalid hybrid planner parameters");
+@@ -88,6 +110,21 @@ public:
+       seed_settings.relax_goal_clearance=planning.relax_goal_clearance;
+       const auto route=planHybrid(*store_->map,seed_settings,position(start.pose),position(goal.pose),cancel);
+       auto opt=optimization_; opt.max_speed=route.mode==Mode::Ground ? ground_speed_:air_speed_;
++      opt.max_yaw_rate=route.mode==Mode::Ground ? ground_max_yaw_rate_ : air_max_yaw_rate_;
++      // 带速触地：目标在地面 + 空中模式 → 终端速度沿 goal_yaw 前进、向下轻触。
++      // 这一步才让「跟着 MINCO 飞」与「带速触地」不再矛盾 —— 触地速度来自
++      // MINCO 的终端边界条件，而不是事后另拼一段多项式。
++      const double goal_yaw=tf2::getYaw(goal.pose.orientation);
++      if (route.mode==Mode::Air && touchdown_h_speed_>0.0 &&
++          std::abs(planning.clearance_goal.z()-planning.ground_z)<1e-6) {
++        const double vd=std::abs(touchdown_v_speed_);
++        opt.final_velocity=Vec3(touchdown_h_speed_*std::cos(goal_yaw),
++                                touchdown_h_speed_*std::sin(goal_yaw), -vd);
++        RCLCPP_INFO(node_->get_logger(),
++          "带速触地：MINCO 终端速度 (%.2f, %.2f, %.2f) m/s（goal_yaw %.1f°）",
++          opt.final_velocity.x(),opt.final_velocity.y(),opt.final_velocity.z(),
++          goal_yaw*57.29577951308232);
++      }
+       auto trajectory=optimizeMinco(route,opt,*store_->map,planning,store_->velocity,cancel);
+       trajectory.goal_yaw=tf2::getYaw(goal.pose.orientation);
+       trajectory.land_at_goal=std::abs(trajectory.sample(trajectory.duration()).z()-settings_.ground_z)<settings_.ground_tolerance;
+@@ -126,7 +163,10 @@ private:
+   }
+   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
+   std::shared_ptr<MapStore> store_; Settings settings_; OptimizerSettings optimization_;
+-  double ground_speed_{0.6},air_speed_{0.5},map_timeout_{2},seed_clearance_{0.08}; std::string frame_; uint64_t plan_id_{0};
++  double ground_speed_{0.6},air_speed_{0.5},ground_max_yaw_rate_{0.0},air_max_yaw_rate_{3.49},map_timeout_{2},seed_clearance_{0.08};
++  // 带速触地终端速度（0 = 关闭，悬停到点）
++  double touchdown_h_speed_{0.0},touchdown_v_speed_{0.08};
++  std::string frame_; uint64_t plan_id_{0};
+   rclcpp_lifecycle::LifecyclePublisher<air_ground_nav_interfaces::msg::HybridTrajectory>::SharedPtr trajectory_pub_;
+   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr search_pub_;
+ };
