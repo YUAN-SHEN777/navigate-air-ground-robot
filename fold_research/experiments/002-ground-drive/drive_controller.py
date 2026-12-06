@@ -365,6 +365,7 @@ class SimBackend:
                  tau_v=0.25, tau_w=0.20):
         self.n, self.e, self.psi = n, e, psi
         self.v = self.w = 0.0
+        self.on_tick = None
         self.dt = dt
         self.v_gain, self.skid_pos, self.skid_neg = v_gain, skid_pos, skid_neg
         self.tau_v, self.tau_w = tau_v, tau_w
@@ -462,6 +463,11 @@ class OdometryBackend:
     def poll(self):
         self.mav.poll()                    # 心跳 + 收 MAVLink
         self._read()
+        # 外部采样钩子（2026-12-06）：drive_to/follow 是阻塞的，
+        # 上层主循环在轮行阶段拿不到控制权，折展角/接触/桨端都会断档。
+        # 这里是最自然的采样点 —— 所有输入都在此行之前更新完毕。
+        if getattr(self, "on_tick", None) is not None:
+            self.on_tick()
 
     def pump(self, secs):
         """⺏ 必须自己实现：否则 `__getattr__` 会把它转发给 `mav.pump`，

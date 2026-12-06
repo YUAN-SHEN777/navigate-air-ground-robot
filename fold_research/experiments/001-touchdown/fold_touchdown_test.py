@@ -199,6 +199,86 @@ class Recorder:
             return None
         return ts, float(pb[2]), float(min(rim))
 
+    # ==== 2026-12-06 新增：004 同轴记录用（不改 latest() 签名）====
+    def _read_tail(self, tag, tail_bytes):
+        """读某个 topic 文件尾部最后一条完整消息（按 'header {' 分块）。"""
+        path = self.paths.get(tag)
+        if not path:
+            return None
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+        if size < 200:
+            return None
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, size - tail_bytes))
+                buf = f.read().decode("utf-8", "ignore")
+        except OSError:
+            return None
+        chunks = buf.split("header {")
+        return chunks[-2] if len(chunks) >= 2 else None
+
+    def latest_full(self):
+        """返回 (sim_t, body_z, rim_min, fold_deg)。
+
+        fold_deg 由 link9 / link10 的【实测】orientation 反推：
+            rot_x_deg(q) = degrees(atan2(R[2,1], R[1,1]))
+        与 001 的 touchdown_analyze.py:rot_x_deg 同一约定。
+
+        为什么要实测角而不是 fold_profile() 的指令角：舵机有响应延迟，
+        再加上梯形曲线的加减速段，0.70 s 的折展过程里两者最多差十几度。
+        触发时序（gear / ext2）是按 above 判的，若记录混用指令角，
+        事后就无法回答"触发那一刻机械臂真的到了多少度"。
+
+        ⚠️ link9 / link10 是【镜像安装】：实测 +33.93 / -33.93。
+        直接 np.mean 会抵消成 0（首版踩过），必须取绝对值后再平均。
+        """
+        base = self.latest()
+        if base is None:
+            return None
+        ts, bz, rim = base
+        ch = self._read_tail("pose", self._TAIL)
+        if not ch:
+            return (ts, bz, rim, float("nan"))
+        degs = []
+        for pm in re.finditer(r"\npose \{(.*?)\n\}", ch, re.S):
+            blk = pm.group(1)
+            nm = re.search(r'name:\s*"([^"]+)"', blk)
+            if not nm or nm.group(1) not in ("link9", "link10"):
+                continue
+            s = re.search(r"orientation\s*\{(.*?)\}", blk, re.S)
+            if not s:
+                continue
+            q = np.array([0.0, 0.0, 0.0, 1.0])
+            for i, k in enumerate(("x", "y", "z", "w")):
+                mm = re.search(k + r":\s*(-?[\d.eE+\-]+)", s.group(1))
+                if mm:
+                    q[i] = float(mm.group(1))
+            R = _q2R(q)
+            degs.append(math.degrees(math.atan2(R[2, 1], R[1, 1])))
+        fold = float(np.mean([abs(d) for d in degs])) if degs else float("nan")
+        return ts, bz, rim, fold
+
+    def latest_prop(self):
+        """返回 4 个桨的指令转速 (rad/s)；失败返回 None。
+
+        数据源 /airground_0/command/prop_speed（MulticopterMotorModel 的
+        actuator 指令），是"桨端输出"最贴近执行器的可观测量。
+
+        ⚠️ 消息文本长这样（重复的标量字段，不是子消息）：
+            header { stamp { sec: 39 nsec: 481000000 } }
+            velocity: 0
+            velocity: 0 ...
+        首版按 velocity { data: ... } 解析，永远匹配不到（踩过）。
+        """
+        ch = self._read_tail("prop", 8000)
+        if not ch:
+            return None
+        vals = [float(v) for v in re.findall(r"velocity:\s*(-?[\d.eE+\-]+)", ch)]
+        return vals if vals else None
+
     def stop(self):
         for p in self.procs:
             p.terminate()

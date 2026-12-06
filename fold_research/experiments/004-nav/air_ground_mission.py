@@ -45,6 +45,8 @@ import os
 import sys
 import time
 
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "002-ground-drive"))
 sys.path.insert(0, os.path.join(HERE, "..", "001-touchdown"))
@@ -143,6 +145,15 @@ class Mission:
         self.landing = None
         self.ground_res = None
 
+        # ---- 同轴记录（2026-12-06）----
+        # 一次任务里同时采四路量，共用一个时钟 t0，供事后画同一时间轴：
+        #   above    真值最低轮缘离地间隙（轮地接触）
+        #   fold_deg link9 实测绕 x 转角（折展角，不是指令角）
+        #   prop     4 桨平均指令转速（桨端输出）
+        #   wheel    轮端估计线速度（dc.v；空中为 0）
+        self.axis = []
+        self.dc = None
+
     # ---------------- 工具 ----------------
     def mark(self, event):
         t = time.time() - self.t0
@@ -161,6 +172,59 @@ class Mission:
                                events=self.timeline), f, ensure_ascii=False, indent=1)
         except Exception as exc:
             print(f"  （时间线保存失败：{exc}）")
+
+    def save_axis(self):
+        """同轴四路数据落盘 axis.csv。
+
+        ⚠️ 轮端（wheel）为什么不能在主循环里采：
+            dc.drive_to() 是【阻塞】的，整个 GROUND_NAV 阶段主循环只调用一次
+            handler，sample_axis() 期间一次也不会执行 —— 首版因此 wheel 全空。
+            改为在这里把 ground_log.json 的 (wt, v) 线性插值到 axis 时间网格上。
+        """
+        # ---- 先把 ground_log 的轮速插值到主网格 ----
+        wheel_ms = [float("nan")] * len(self.axis)
+        try:
+            import json
+            gl = os.path.join(self.args.record_dir, "ground_log.json")
+            if os.path.exists(gl) and self.axis:
+                recs = json.load(open(gl))
+                tw = [r["wt"] - self.t0 for r in recs if "wt" in r and "v" in r]
+                vv = [abs(float(r["v"])) for r in recs if "wt" in r and "v" in r]
+                if tw:
+                    ts = [r[0] for r in self.axis]
+                    wheel_ms = list(np.interp(ts, tw, vv,
+                                              left=0.0, right=vv[-1]))
+        except Exception as exc:
+            print(f"  （轮速合并失败：{exc}）")
+        # 任务最初阶段（还没到地面）保持 0，避免 left 外插
+        self.axis = [(r[0], r[1], r[2], r[3], wheel_ms[i])
+                     for i, r in enumerate(self.axis)]
+        self._save_axis_raw()
+
+    def _save_axis_raw(self):
+        """原始落盘（无轮速合并）。
+
+        列：t, above, fold_deg, prop_rads, wheel_ms
+        t 从任务 t0 起算（与 timeline.json 的 events 同一时钟）。
+        首行 '#' 注释里带 anchor_wall / anchor_sim，供离线把墙钟换成仿真时间。
+        """
+        if not self.axis:
+            print("  （axis 无数据，跳过）")
+            return
+        try:
+            os.makedirs(self.args.record_dir, exist_ok=True)
+            path = os.path.join(self.args.record_dir, "axis.csv")
+            with open(path, "w") as f:
+                f.write(f"# t0={self.t0:.6f} "
+                        f"anchor_wall={getattr(self, 'anchor_wall', '')} "
+                        f"anchor_sim={getattr(self, 'anchor_sim', '')} "
+                        f"fold_deg_cmd={self.args.fold_deg:.1f}\n")
+                f.write("t,above,fold_deg,prop_rads,wheel_ms\n")
+                for r in self.axis:
+                    f.write("%.4f,%.4f,%.3f,%.1f,%.4f\n" % r)
+            print(f"  同轴记录 → {path}（{len(self.axis)} 行）")
+        except Exception as exc:
+            print(f"  （axis 保存失败：{exc}）")
 
     def above(self):
         """真值：最低轮缘离地间隙（米）。折展后 EKF 高度不可信，必须用真值。"""
@@ -403,6 +467,10 @@ class Mission:
                       f"mode=0x{(self.mav.custom_mode or 0):08x}")
         dc = D.DriveController(self.mav, v_cruise=a.ground_v,
                                arrive_r=a.ground_arrive)
+        self.dc = dc
+        # 轮行阶段主循环被 drive_to 阻塞 -> 借助 DriveController.poll()
+        # 的 on_tick 钩子继续采样，保证四路量在同一时间轴上不断档。
+        dc.on_tick = self.sample_axis
         res = dc.drive_to(self.gnd[0], self.gnd[1], psi=self.psi,
                           timeout=a.ground_timeout, label="地面")
         self.ground_res = res
@@ -426,9 +494,41 @@ class Mission:
         try:
             while self.state != ST_DONE:
                 handlers[self.state]()
+                self.sample_axis()
         finally:
             self.cleanup()
         return self.report()
+
+    # 采样限流：每次要读 pose.txt(24KB)+prop.txt(8KB)，若跟着 poll() 跑满
+    # 50 Hz 就是 1.6 MB/s 磁盘 IO —— 会把 _read() 的节奏拖慢、joint_state
+    # 管道积压，轮行闭环直接发散（实测地面终点误差从 0.17 m 炸到 25.7 m）。
+    # 10 Hz 足够刻画 0.7 s 的折展过程，且不影响控制循环。
+    AXIS_HZ = 10.0
+
+    def sample_axis(self):
+        """采一行同轴数据。失败一律记 NaN，绝不抛异常打断任务。"""
+        nan = float("nan")
+        t = time.time() - self.t0
+        if getattr(self, "_axis_last_t", -1e9) + 1.0 / self.AXIS_HZ > t:
+            return
+        self._axis_last_t = t
+        above = fold = prop = wheel = nan
+        try:
+            if self.rec:
+                full = self.rec.latest_full()
+                if full is not None:
+                    above, fold = full[2], full[3]
+                pv = self.rec.latest_prop()
+                if pv:
+                    prop = sum(pv) / len(pv)
+        except Exception:
+            pass
+        try:
+            if self.dc is not None:
+                wheel = abs(float(getattr(self.dc, "v", 0.0)))
+        except Exception:
+            pass
+        self.axis.append((t, above, fold, prop, wheel))
 
     def cleanup(self):
         try:
@@ -457,6 +557,7 @@ class Mission:
     def report(self):
         a = self.args
         self.save_timeline()
+        self.save_axis()
         print("\n" + "=" * 72)
         print("空地统一任务结果")
         print("=" * 72)
